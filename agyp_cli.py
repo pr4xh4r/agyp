@@ -55,7 +55,7 @@ try:
 except (ImportError, KeyError):
     _SYSTEM_HOME = REAL_HOME
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 
 # ── Brand Colors (Antigravity TrueColor ANSI) ──────────────────────────────────
 C_BLUE   = "\033[38;2;66;133;244m"
@@ -254,6 +254,7 @@ class KeyringManager:
             except Exception:
                 return False
         elif sys.platform.startswith("linux"):
+            success = False
             # 1. Native D-Bus SecretService
             try:
                 import dbus
@@ -261,12 +262,17 @@ class KeyringManager:
                 service = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
                 iface = dbus.Interface(service, "org.freedesktop.Secret.Service")
                 res = iface.SearchItems({"service": cls.SERVICE, "username": cls.USERNAME})
-                for p in res[0]:
+                items = []
+                if res and len(res) > 0 and res[0]:
+                    items.extend(res[0])
+                if res and len(res) > 1 and res[1]:
+                    items.extend(res[1])
+                for p in items:
                     try:
                         bus.get_object("org.freedesktop.secrets", p).Delete(dbus_interface="org.freedesktop.Secret.Item")
+                        success = True
                     except Exception:
                         pass
-                return True
             except Exception:
                 pass
 
@@ -275,11 +281,11 @@ class KeyringManager:
                 try:
                     subprocess.run(
                         ["secret-tool", "clear", "service", cls.SERVICE, "username", cls.USERNAME],
-                        check=True,
+                        stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=3
                     )
-                    return True
+                    success = True
                 except Exception:
                     pass
 
@@ -287,22 +293,42 @@ class KeyringManager:
             try:
                 import keyring
                 keyring.delete_password(cls.SERVICE, cls.USERNAME)
-                return True
+                success = True
             except Exception:
                 pass
+
+            return success
 
         return False
 
     @classmethod
     def extract_email(cls, token_str):
-        """Extract user email from the JWT id_token inside the stored JSON token."""
+        """Extract user email from id_token_email or JWT id_token inside the stored JSON token."""
         if not token_str:
             return None
         try:
-            import base64
-            data = json.loads(token_str)
+            if isinstance(token_str, dict):
+                data = token_str
+            else:
+                data = json.loads(token_str)
+            if not isinstance(data, dict):
+                return None
+            # 1. Direct fields written by agy StoredToken
+            for key in ("id_token_email", "email"):
+                val = data.get(key)
+                if val and isinstance(val, str) and "@" in val:
+                    return val.strip().lower()
+            # 2. Sub-dict inside token
+            tok_obj = data.get("token")
+            if isinstance(tok_obj, dict):
+                for key in ("id_token_email", "email"):
+                    val = tok_obj.get(key)
+                    if val and isinstance(val, str) and "@" in val:
+                        return val.strip().lower()
+            # 3. JWT id_token payload
             id_token = data.get("id_token")
             if id_token and isinstance(id_token, str) and "." in id_token:
+                import base64
                 parts = id_token.split(".")
                 if len(parts) >= 2:
                     p = parts[1] + "=" * (-len(parts[1]) % 4)
@@ -320,7 +346,10 @@ class KeyringManager:
         if not token_str:
             return None
         try:
-            data = json.loads(token_str)
+            if isinstance(token_str, dict):
+                data = token_str
+            else:
+                data = json.loads(token_str)
             return data.get("token", {}).get("refresh_token")
         except Exception:
             return None
@@ -347,11 +376,18 @@ def safe_merge_token(new_tok_str, existing_tok_str=None, bound_email=None):
 
     new_email = KeyringManager.extract_email(new_tok_str)
 
+    # If bound_email was not explicitly passed, infer it from existing token
+    if not bound_email and existing_tok_str:
+        bound_email = KeyringManager.extract_email(existing_tok_str)
+
     # Enforce account ownership: A profile bound to an account MUST NEVER accept another account's token!
     if bound_email:
         bound_norm = bound_email.strip().lower()
         if new_email and new_email.strip().lower() != bound_norm:
             return None, None, f"mismatch: token is for {new_email}, profile is bound to {bound_email}"
+        if not new_email:
+            # If the profile is bound to an account, reject unidentifiable tokens to prevent cross-contamination
+            return None, None, f"rejected: token has no identifiable email, profile is bound to {bound_email}"
 
     existing_data = {}
     if existing_tok_str:
@@ -386,9 +422,11 @@ def safe_merge_token(new_tok_str, existing_tok_str=None, bound_email=None):
     if not new_data.get("auth_method") and existing_data.get("auth_method"):
         new_data["auth_method"] = existing_data["auth_method"]
 
-    final_email = new_email or bound_email
+    final_email = bound_email or new_email
     if not final_email:
         final_email = KeyringManager.extract_email(json.dumps(new_data))
+    if final_email:
+        new_data["id_token_email"] = final_email
 
     return json.dumps(new_data), final_email, "ok"
 
@@ -1363,9 +1401,46 @@ def _get_private_browser_cmd():
     command, the OAuth page opens in a clean session with NO pre-logged-in Google
     account — forcing a genuine fresh sign-in where the user can pick any account.
 
-    Returns a BROWSER-format string (with %s placeholder for the URL), or None
+    Returns a launcher path or BROWSER-format string (with %s placeholder for the URL), or None
     if no supported browser is found.
     """
+    launcher = Path(__file__).resolve().parent / "private-browser-launcher"
+    if not launcher.is_file() or not os.access(launcher, os.X_OK):
+        try:
+            launcher.write_text(
+                "#!/bin/bash\n"
+                "# Private browser launcher for agyp fresh profile login\n"
+                "URL=\"$1\"\n"
+                "if [ -z \"$URL\" ]; then\n"
+                "    exit 0\n"
+                "fi\n\n"
+                "for b in google-chrome-stable google-chrome chromium-browser chromium brave-browser brave microsoft-edge firefox; do\n"
+                "    cmd=$(command -v \"$b\" 2>/dev/null)\n"
+                "    if [ -n \"$cmd\" ]; then\n"
+                "        case \"$b\" in\n"
+                "            firefox*|firefox-esr*)\n"
+                "                exec \"$cmd\" --private-window \"$URL\"\n"
+                "                ;;\n"
+                "            microsoft-edge*)\n"
+                "                exec \"$cmd\" --inprivate \"$URL\"\n"
+                "                ;;\n"
+                "            *)\n"
+                "                exec \"$cmd\" --incognito \"$URL\"\n"
+                "                ;;\n"
+                "        esac\n"
+                "    fi\n"
+                "done\n\n"
+                "if [ -x /usr/bin/xdg-open ]; then\n"
+                "    exec /usr/bin/xdg-open \"$URL\"\n"
+                "fi\n",
+                encoding="utf-8"
+            )
+            launcher.chmod(0o755)
+        except Exception:
+            pass
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return str(launcher)
+
     if sys.platform == "darwin":
         mac_apps = [
             ("/Applications/Google Chrome.app", 'open -na "Google Chrome" --args --incognito %s'),
@@ -1611,7 +1686,7 @@ def clear_last_active():
         pass
 
 
-def _sync_profile_now(profile_name, profile_dir, session_start_ts=None):
+def _sync_profile_now(profile_name, profile_dir, session_start_ts=None, stale_token=None):
     """Safely and immediately syncs live tokens into profile_dir.
     Guarantees:
       - Never overwrites a profile with a token from a different Google account.
@@ -1637,19 +1712,21 @@ def _sync_profile_now(profile_name, profile_dir, session_start_ts=None):
                     pass
 
         # Determine bound email:
-        # A profile is bound ONLY if it has an existing saved token file!
-        # If there is no existing token file, this is a fresh or reset profile:
-        # it must NEVER reject a newly acquired token due to stale metadata!
         bound_email = None
         if existing_tok:
             bound_email = KeyringManager.extract_email(existing_tok)
-            if not bound_email:
-                meta = _load_meta(profile_name)
-                bound_email = meta.get("email")
+        if not bound_email:
+            meta = _load_meta(profile_name)
+            bound_email = meta.get("email")
 
         # Capture token from system keyring and safely validate/merge
         tok = KeyringManager.get_token()
         if tok:
+            # If this is a fresh profile and the keyring still has the stale token from
+            # before the session started, do NOT adopt it!
+            if not existing_tok and stale_token and tok == stale_token:
+                return
+
             merged_tok, email, status = safe_merge_token(tok, existing_tok, bound_email)
             if merged_tok:
                 if merged_tok != existing_tok:
@@ -1665,7 +1742,7 @@ def _sync_profile_now(profile_name, profile_dir, session_start_ts=None):
         pass
 
 
-def _start_autosync_watcher(profile_name, profile_dir, session_start_ts=None):
+def _start_autosync_watcher(profile_name, profile_dir, session_start_ts=None, stale_token=None):
     """Start a background daemon thread that polls for newly acquired credentials
     and persists them immediately into profile_dir with strict account validation.
     """
@@ -1673,7 +1750,7 @@ def _start_autosync_watcher(profile_name, profile_dir, session_start_ts=None):
 
     def _watcher_loop():
         while not stop_event.is_set():
-            _sync_profile_now(profile_name, profile_dir, session_start_ts)
+            _sync_profile_now(profile_name, profile_dir, session_start_ts, stale_token=stale_token)
             stop_event.wait(3.0)
 
     t = threading.Thread(target=_watcher_loop, name=f"agyp-sync-{profile_name}", daemon=True)
@@ -1712,7 +1789,10 @@ def _auto_recover_interrupted():
             if not is_running and last_p:
                 p_dir = PROFILES_DIR / last_p
                 if p_dir.exists():
-                    _sync_profile_now(last_p, p_dir)
+                    # Only recover if this profile was already established with an account!
+                    # Never sync a stale keyring token into a fresh/unbound profile!
+                    if (p_dir / KEYRING_TOKEN_FILE).exists() or _load_meta(last_p).get("email"):
+                        _sync_profile_now(last_p, p_dir)
                 clear_last_active()
     except Exception:
         pass
@@ -1800,10 +1880,14 @@ def launch_isolated(profile, args):
     print(f"{C_GREEN}Launching isolated environment...{C_RESET}")
 
     private_browser = None
+    stale_token = None
+    bin_dir = profile_dir / ".bin"
+
     if fresh:
         private_browser = _get_private_browser_cmd()
         _warn_browser_account_switch(profile, private_browser)
         _deep_clear_real_home_auth()
+        stale_token = KeyringManager.get_token()
     else:
         print()
 
@@ -1820,6 +1904,8 @@ def launch_isolated(profile, args):
             pass
     else:
         KeyringManager.delete_token()
+        if fresh and not stale_token:
+            stale_token = KeyringManager.get_token()
 
     set_last_active(profile)
 
@@ -1833,20 +1919,32 @@ def launch_isolated(profile, args):
     env["XDG_CACHE_HOME"]  = str(profile_dir / ".cache")
     env["XDG_STATE_HOME"]  = str(profile_dir / ".local" / "state")
 
-    if private_browser:
+    # If fresh profile, set up incognito xdg-open shim so OAuth doesn't auto-pick default account
+    if fresh and private_browser:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        xdg_shim = bin_dir / "xdg-open"
+        xdg_shim.write_text(
+            f"#!/bin/bash\nexec '{private_browser}' \"$@\"\n",
+            encoding="utf-8"
+        )
+        xdg_shim.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["BROWSER"] = private_browser
+    else:
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir, ignore_errors=True)
 
     _preseed_agy_slots(profile_dir)
 
     extra = " ".join(f"'{a}'" for a in args) if args else ""
 
-    # Start background autosync watcher with account safety
-    stop_sync = _start_autosync_watcher(profile, profile_dir, session_start_ts)
+    # Start background autosync watcher with account safety and stale token rejection
+    stop_sync = _start_autosync_watcher(profile, profile_dir, session_start_ts, stale_token=stale_token)
 
     def _sig_handler(signum, frame):
         try:
             stop_sync.set()
-            _sync_profile_now(profile, profile_dir, session_start_ts)
+            _sync_profile_now(profile, profile_dir, session_start_ts, stale_token=stale_token)
             clear_last_active()
         except Exception:
             pass
@@ -1863,13 +1961,15 @@ def launch_isolated(profile, args):
         _bash_run(env, f"'{agy_bin}' {extra}".strip())
     finally:
         stop_sync.set()
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir, ignore_errors=True)
         for sig, h in old_handlers.items():
             try:
                 signal.signal(sig, h)
             except Exception:
                 pass
 
-        _sync_profile_now(profile, profile_dir, session_start_ts)
+        _sync_profile_now(profile, profile_dir, session_start_ts, stale_token=stale_token)
         clear_last_active()
         _harvest_newest_token(profile_dir, session_start_ts)
         _persist_profile_email(profile, session_start_ts)
@@ -1903,6 +2003,17 @@ def launch_unified(profile, args):
     email_tag = f"  [{C_CYAN}{p_email}{C_BLUE}]" if p_email else f"  [{C_YELLOW}login required{C_BLUE}]"
     print(f"\n{C_BLUE}Switching to profile '{C_WHITE}{profile}{C_BLUE}'{email_tag}  [{C_YELLOW}unified{C_BLUE}]{C_RESET}")
 
+    fresh = _is_fresh_profile(profile_dir)
+    stale_token = None
+    private_browser = None
+    bin_dir = profile_dir / ".bin"
+
+    if fresh:
+        private_browser = _get_private_browser_cmd()
+        _warn_browser_account_switch(profile, private_browser)
+        _deep_clear_real_home_auth()
+        stale_token = KeyringManager.get_token()
+
     session_start_ts = time.time()
 
     # Swap system keyring token
@@ -1916,20 +2027,37 @@ def launch_unified(profile, args):
             pass
     else:
         KeyringManager.delete_token()
+        if fresh and not stale_token:
+            stale_token = KeyringManager.get_token()
 
     swap_in_profile(profile_dir)
     set_last_active(profile)
     print(f"{C_GREEN}Auth tokens swapped. Launching...{C_RESET}\n")
 
+    env = os.environ.copy()
+    if fresh and private_browser:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        xdg_shim = bin_dir / "xdg-open"
+        xdg_shim.write_text(
+            f"#!/bin/bash\nexec '{private_browser}' \"$@\"\n",
+            encoding="utf-8"
+        )
+        xdg_shim.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["BROWSER"] = private_browser
+    else:
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir, ignore_errors=True)
+
     extra = " ".join(f"'{a}'" for a in args) if args else ""
 
     # Start background autosync watcher with session scoping
-    stop_sync = _start_autosync_watcher(profile, profile_dir, session_start_ts)
+    stop_sync = _start_autosync_watcher(profile, profile_dir, session_start_ts, stale_token=stale_token)
 
     def _sig_handler_uni(signum, frame):
         try:
             stop_sync.set()
-            _sync_profile_now(profile, profile_dir, session_start_ts)
+            _sync_profile_now(profile, profile_dir, session_start_ts, stale_token=stale_token)
             save_back_profile(profile_dir)
             clear_last_active()
         except Exception:
@@ -1944,16 +2072,18 @@ def launch_unified(profile, args):
             pass
 
     try:
-        _bash_run(os.environ.copy(), f"'{agy_bin}' {extra}".strip())
+        _bash_run(env, f"'{agy_bin}' {extra}".strip())
     finally:
         stop_sync.set()
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir, ignore_errors=True)
         for sig, h in old_handlers.items():
             try:
                 signal.signal(sig, h)
             except Exception:
                 pass
 
-        _sync_profile_now(profile, profile_dir, session_start_ts)
+        _sync_profile_now(profile, profile_dir, session_start_ts, stale_token=stale_token)
         save_back_profile(profile_dir)
         clear_last_active()
         _persist_profile_email(profile, session_start_ts)

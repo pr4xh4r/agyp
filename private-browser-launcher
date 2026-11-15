@@ -1,0 +1,29 @@
+#!/bin/bash
+# Private browser launcher for agyp fresh profile login
+URL="$1"
+if [ -z "$URL" ]; then
+    exit 0
+fi
+
+# Try launching known browsers in private/incognito mode
+for b in google-chrome-stable google-chrome chromium brave-browser brave microsoft-edge firefox; do
+    cmd=$(command -v "$b" 2>/dev/null)
+    if [ -n "$cmd" ]; then
+        case "$b" in
+            firefox*|firefox-esr*)
+                exec "$cmd" --private-window "$URL"
+                ;;
+            microsoft-edge*)
+                exec "$cmd" --inprivate "$URL"
+                ;;
+            *)
+                exec "$cmd" --incognito "$URL"
+                ;;
+        esac
+    fi
+done
+
+# Fallback to system xdg-open if no private browser matched
+if [ -x /usr/bin/xdg-open ]; then
+    exec /usr/bin/xdg-open "$URL"
+fi

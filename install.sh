@@ -38,6 +38,11 @@ echo "[*] Installing agyp_cli.py to $INSTALL_DIR..."
 cp "$SCRIPT_DIR/agyp_cli.py" "$INSTALL_DIR/agyp_cli.py"
 chmod +x "$INSTALL_DIR/agyp_cli.py"
 
+if [ -f "$SCRIPT_DIR/private-browser-launcher" ]; then
+    cp "$SCRIPT_DIR/private-browser-launcher" "$INSTALL_DIR/private-browser-launcher"
+    chmod +x "$INSTALL_DIR/private-browser-launcher"
+fi
+
 # ── CLI launcher ──────────────────────────────────────────────────────────────
 cat > "$BIN_DIR/agyp-cli" << EOF
 #!/usr/bin/env python3
