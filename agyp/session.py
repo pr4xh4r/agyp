@@ -20,6 +20,12 @@ from agyp.locking import (
 )
 from agyp.logging_utils import get_logger
 from agyp.paths import AppPaths
+from agyp.permissions import (
+    create_dir_link_or_junction,
+    is_link_or_junction,
+    safe_rmtree,
+    unlink_link_or_junction,
+)
 from agyp.platform_adapter import PlatformAdapter, launch_process
 from agyp.recovery import RecoveryManager
 from agyp.store import ConfigManager, ProfileManager, ProfileStore
@@ -87,6 +93,31 @@ class SessionManager:
             )
         return exe
 
+    _SHARED_GEMINI_DIRS: tuple[Path, ...] = (
+        Path(".gemini") / "config",
+        Path(".gemini") / "antigravity-cli" / "conversations",
+        Path(".gemini") / "antigravity-cli" / "brain",
+        Path(".gemini") / "antigravity-cli" / "persistent_terminals",
+        Path(".gemini") / "antigravity-cli" / "mcp",
+        Path(".gemini") / "antigravity-cli" / "plugin_data",
+    )
+    _OPTIONAL_SHARED_CLI_DIRS: tuple[str, ...] = ("skills", "commands", "extensions")
+    _SHARED_CLI_STATE_FILES: tuple[str, ...] = (
+        "jetski_state.pbtxt",
+        "settings.json",
+        "installation_id",
+    )
+    _EXCLUDED_SYNC_NAMES: frozenset[str] = frozenset(
+        {
+            "antigravity-oauth-token",
+            "oauth_creds.json",
+            "google_accounts.json",
+            "keyring_token.json",
+            "keyring_token.json.bak",
+            "keyring_token.json.bak2",
+        }
+    )
+
     def inside_agy_session(self) -> bool:
         if ".agy_accounts" in str(self.paths.env_home):
             return True
@@ -96,14 +127,20 @@ class SessionManager:
         except ValueError:
             return False
 
+    def unified_home(self) -> Path:
+        """Return the shared home directory for unified storage, escaping nested isolated HOME."""
+        if self.inside_agy_session():
+            return self.paths.system_home
+        return self.paths.env_home
+
     @classmethod
     def _safe_sync_tree(
         cls, src: Path, dst: Path, overwrite_existing: bool = True
     ) -> None:
-        """Recursively sync `src` into `dst`, skipping symlinks and unwritable entries safely."""
-        if not src.is_dir() or src.is_symlink():
+        """Recursively sync `src` into `dst`, skipping links/junctions, auth files, and unwritable entries."""
+        if not src.is_dir() or is_link_or_junction(src):
             return
-        if dst.is_symlink():
+        if is_link_or_junction(dst):
             return
         try:
             dst.mkdir(parents=True, exist_ok=True)
@@ -119,15 +156,18 @@ class SessionManager:
 
         for entry in entries:
             try:
-                if entry.is_symlink():
+                if entry.name in cls._EXCLUDED_SYNC_NAMES or entry.is_symlink():
+                    continue
+                src_entry = Path(entry.path)
+                if is_link_or_junction(src_entry):
                     continue
                 dst_entry = dst / entry.name
-                if dst_entry.is_symlink():
+                if is_link_or_junction(dst_entry):
                     continue
 
                 if entry.is_dir(follow_symlinks=False):
                     cls._safe_sync_tree(
-                        Path(entry.path),
+                        src_entry,
                         dst_entry,
                         overwrite_existing=overwrite_existing,
                     )
@@ -154,6 +194,39 @@ class SessionManager:
                 _log.debug("Skipping entry '%s': %s", entry.path, exc)
 
     @classmethod
+    def _sync_cli_state_files(
+        cls,
+        src_cli: Path,
+        dst_cli: Path,
+        overwrite_existing: bool = True,
+        only_if_newer: bool = False,
+    ) -> None:
+        if not src_cli.is_dir():
+            return
+        try:
+            dst_cli.mkdir(parents=True, exist_ok=True)
+            for fname in cls._SHARED_CLI_STATE_FILES:
+                f = src_cli / fname
+                dst_f = dst_cli / fname
+                if is_link_or_junction(dst_f) or not f.is_file() or is_link_or_junction(f):
+                    continue
+                if dst_f.exists():
+                    if not overwrite_existing:
+                        continue
+                    if only_if_newer:
+                        try:
+                            if dst_f.stat().st_mtime >= f.stat().st_mtime:
+                                continue
+                        except OSError:
+                            pass
+                try:
+                    shutil.copy2(f, dst_f)
+                except OSError as exc:
+                    _log.debug("Skipping state file '%s': %s", f, exc)
+        except OSError as exc:
+            _log.debug("Skipping CLI state dir '%s': %s", dst_cli, exc)
+
+    @classmethod
     def _sync_gemini_state(
         cls, src_home: Path, dst_home: Path, overwrite_existing: bool = True
     ) -> None:
@@ -169,22 +242,7 @@ class SessionManager:
         src_cli = src_home / ".gemini" / "antigravity-cli"
         if src_cli.is_dir():
             dst_cli = dst_home / ".gemini" / "antigravity-cli"
-            try:
-                dst_cli.mkdir(parents=True, exist_ok=True)
-                for fname in ("jetski_state.pbtxt", "settings.json", "installation_id"):
-                    f = src_cli / fname
-                    dst_f = dst_cli / fname
-                    if dst_f.is_symlink():
-                        continue
-                    if not overwrite_existing and dst_f.exists():
-                        continue
-                    if f.is_file() and not f.is_symlink():
-                        try:
-                            shutil.copy2(f, dst_f)
-                        except OSError as exc:
-                            _log.debug("Skipping state file '%s': %s", f, exc)
-            except OSError as exc:
-                _log.debug("Skipping CLI state dir '%s': %s", dst_cli, exc)
+            cls._sync_cli_state_files(src_cli, dst_cli, overwrite_existing=overwrite_existing)
 
             src_cache = src_cli / "cache"
             if src_cache.is_dir():
@@ -194,15 +252,88 @@ class SessionManager:
                     overwrite_existing=overwrite_existing,
                 )
 
+    def _shared_dir_relpaths(self, u_home: Path, profile_dir: Path) -> list[Path]:
+        rels = list(self._SHARED_GEMINI_DIRS)
+        for opt in self._OPTIONAL_SHARED_CLI_DIRS:
+            rel = Path(".gemini") / "antigravity-cli" / opt
+            if (u_home / rel).exists() or (profile_dir / rel).exists():
+                rels.append(rel)
+        return rels
+
+    def setup_shared_gemini_links(
+        self, profile_dir: Path, target_home: Path | None = None
+    ) -> list[Path]:
+        """Link non-auth `.gemini` storage dirs from `unified_home` into `profile_dir`.
+
+        Returns any relative directory paths that could not be linked and fell back to tree sync.
+        """
+        u_home = target_home or self.unified_home()
+        if profile_dir.resolve() == u_home.resolve():
+            return []
+
+        (u_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        (profile_dir / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        fallback_rels: list[Path] = []
+
+        for rel in self._shared_dir_relpaths(u_home, profile_dir):
+            src = u_home / rel
+            dst = profile_dir / rel
+            if not is_link_or_junction(src):
+                src.mkdir(parents=True, exist_ok=True)
+
+            if is_link_or_junction(dst):
+                try:
+                    if dst.resolve() == src.resolve():
+                        continue
+                except OSError:
+                    pass
+                unlink_link_or_junction(dst)
+            elif dst.exists():
+                if dst.is_dir():
+                    self._safe_sync_tree(dst, src, overwrite_existing=False)
+                    try:
+                        safe_rmtree(dst)
+                    except OSError as exc:
+                        _log.debug("Could not replace '%s' with shared link: %s", dst, exc)
+                        self._safe_sync_tree(src, dst, overwrite_existing=False)
+                        fallback_rels.append(rel)
+                        continue
+                else:
+                    fallback_rels.append(rel)
+                    continue
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not create_dir_link_or_junction(src, dst):
+                self._safe_sync_tree(src, dst, overwrite_existing=False)
+                fallback_rels.append(rel)
+
+        self._sync_cli_state_files(
+            u_home / ".gemini" / "antigravity-cli",
+            profile_dir / ".gemini" / "antigravity-cli",
+            overwrite_existing=True,
+            only_if_newer=True,
+        )
+        return fallback_rels
+
+    def unlink_shared_gemini_links(self, profile_dir: Path) -> None:
+        """Unlink any shared `.gemini` links/junctions inside `profile_dir` for clean isolation."""
+        rels = list(self._SHARED_GEMINI_DIRS) + [
+            Path(".gemini") / "antigravity-cli" / opt for opt in self._OPTIONAL_SHARED_CLI_DIRS
+        ]
+        for rel in rels:
+            dst = profile_dir / rel
+            if is_link_or_junction(dst):
+                unlink_link_or_junction(dst)
+
     def swap_in_unified(self, profile_dir: Path) -> None:
-        """Seed missing shared `.gemini` state and swap profile tokens into `env_home`."""
-        target_home = self.paths.env_home
+        """Seed missing shared `.gemini` state and swap profile tokens into `unified_home`."""
+        target_home = self.unified_home()
         self._sync_gemini_state(profile_dir, target_home, overwrite_existing=False)
 
         for rel in TOKEN_RELPATHS:
             src = profile_dir / rel
             dst = target_home / rel
-            if dst.is_symlink():
+            if is_link_or_junction(dst):
                 continue
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -214,14 +345,14 @@ class SessionManager:
                 _log.debug("Token swap skipped for '%s': %s", dst, exc)
 
     def save_back_unified(self, profile_dir: Path) -> None:
-        """Save updated `.gemini` state and tokens from `env_home` back to `profile_dir`."""
-        target_home = self.paths.env_home
+        """Save updated `.gemini` state and tokens from `unified_home` back to `profile_dir`."""
+        target_home = self.unified_home()
         self._sync_gemini_state(target_home, profile_dir, overwrite_existing=True)
 
         for rel in TOKEN_RELPATHS:
             src = target_home / rel
             dst = profile_dir / rel
-            if dst.is_symlink():
+            if is_link_or_junction(dst):
                 continue
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -240,6 +371,25 @@ class SessionManager:
             if p != profile_name and (self.profile_mgr.get_profile_email(p) or "").lower() == norm
         ]
 
+    def _build_primary_unified_env(self) -> dict[str, str]:
+        if self.inside_agy_session():
+            return self.platform.build_unified_env(os.environ, self.unified_home())
+        env = dict(os.environ)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+        return env
+
+    def _is_tx_alive_for_other_profile(self, profile_name: str) -> dict | None:
+        tx = self.recovery_mgr.read_active_transaction()
+        if not tx or not tx.get("profile") or tx.get("profile") == profile_name:
+            return None
+        t_pid = int(tx.get("parent_pid") or tx.get("pid") or 0)
+        c_pid = int(tx.get("child_pid") or 0)
+        if (t_pid and self.platform.is_pid_running(t_pid)) or (
+            c_pid and self.platform.is_pid_running(c_pid)
+        ):
+            return tx
+        return None
+
     def launch_profile(
         self,
         profile_name: str,
@@ -250,10 +400,13 @@ class SessionManager:
     ) -> tuple[int, list[str]]:
         """Launch `agy` under `profile_name`, returning `(exit_code, duplicate_profiles)`.
 
-        - `isolated` mode uses per-profile file token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`),
-          so ANY profile (same or different) can run concurrently in any number of terminals.
-        - `unified` mode shares `~/.gemini` + global keyring, allowing multiple terminals for the
-          SAME profile and blocking only conflicting DIFFERENT profiles in `unified`/`login` mode.
+        - `isolated` mode uses per-profile home and file token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`),
+          so ANY profile (same or different) can run concurrently with completely separate history & tokens.
+        - `unified` mode shares `~/.gemini` storage:
+          - Primary holder (or multiple terminals of the same profile) uses global keyring + `~/.gemini`.
+          - When another profile holds the global keyring, additional profiles launched in `unified`
+            share `~/.gemini` storage via links while keeping per-profile file tokens (`unified_shared`),
+            never overwriting each other's auth or downgrading to blank isolated storage.
         """
         self.recovery_mgr.recover_if_interrupted()
 
@@ -267,7 +420,7 @@ class SessionManager:
 
         agy_exe = self.resolve_agy()
         cfg = self.config_mgr.load_config()
-        launch_mode = mode or cfg.get("default_mode", "isolated")
+        launch_mode = mode or self.config_mgr.get_launch_mode()
         sync_interval = float(cfg.get("auto_sync_interval", 3.0))
         work_dir = cwd or Path.cwd()
         profile_dir = summary.profile_dir
@@ -287,68 +440,11 @@ class SessionManager:
         legacy_secondary = False
         fresh = False
         env: dict[str, str] = {}
+        fallback_sync_rels: list[Path] = []
+        use_file_auth = launch_mode != "unified"
+        file_lease_mode = "isolated"
 
-        if launch_mode != "unified":
-            # Isolated mode: per-profile file token storage -> fully parallel across all accounts!
-            prof_lock = GlobalAuthLock(
-                self.paths.locks_dir / f"prof_{summary.name}.lock",
-                profile_name=summary.name,
-                phase="transition",
-            )
-            prof_lock.acquire(timeout=2.0)
-            try:
-                existing_iso = [
-                    s
-                    for s in self.lease_registry.list_active_sessions()
-                    if s.get("profile") == summary.name and s.get("mode") != "unified"
-                ]
-                login_same = [s for s in existing_iso if s.get("mode") == "login"]
-                if login_same:
-                    raise LockAcquisitionError(
-                        f"Profile '{summary.name}' is currently signing in "
-                        f"(PID {login_same[0].get('pid', '?')}). Wait for login to finish.",
-                        holder=login_same[0],
-                    )
-
-                profile_tok = self.cred_store.get_profile_token(summary.name)
-                fresh = not profile_tok and not self.token_mgr.has_local_token_files(profile_dir)
-
-                if existing_iso and fresh:
-                    raise LockAcquisitionError(
-                        f"Profile '{summary.name}' is signing in for the first time "
-                        f"(PID {existing_iso[0].get('pid', '?')}). Wait for sign-in to complete.",
-                        holder=existing_iso[0],
-                    )
-
-                if not existing_iso:
-                    if profile_tok:
-                        tok_email = extract_email(profile_tok)
-                        if summary.email and tok_email and tok_email != summary.email.lower():
-                            raise RuntimeError(
-                                f"Credential identity mismatch for '{summary.name}': "
-                                f"token is {tok_email}, expected {summary.email}."
-                            )
-                        self.token_mgr.seed_local_token_file(profile_dir, profile_tok)
-                    self.token_mgr.preseed_agy_slots(profile_dir)
-
-                lease = self.lease_registry.acquire_lease(summary.name, "isolated")
-                env = self.platform.build_isolated_env(os.environ, profile_dir)
-                env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
-                if fresh:
-                    self.platform.setup_private_browser_env(env, shim_dir)
-
-                self.config_mgr.set_selected_profile(summary.name)
-                self.store.save_meta(
-                    summary.name, last_used=datetime.now(timezone.utc).isoformat()
-                )
-            except Exception:
-                shutil.rmtree(shim_dir, ignore_errors=True)
-                if lease is not None:
-                    self.lease_registry.release_lease(lease)
-                raise
-            finally:
-                prof_lock.release()
-        else:
+        if launch_mode == "unified":
             tx_lock = GlobalAuthLock(
                 self.paths.auth_lock_file, profile_name=summary.name, phase="transition"
             )
@@ -370,82 +466,76 @@ class SessionManager:
                 ):
                     legacy_secondary = True
                     lease = self.lease_registry.acquire_lease(summary.name, launch_mode)
-                    env = dict(os.environ)
+                    env = self._build_primary_unified_env()
                     self.config_mgr.set_selected_profile(summary.name)
                     self.store.save_meta(
                         summary.name, last_used=datetime.now(timezone.utc).isoformat()
                     )
                 else:
-                    shutil.rmtree(shim_dir, ignore_errors=True)
-                    other_p = holder.get("profile", "unknown")
-                    pid_s = holder.get("pid", "?")
-                    raise LockAcquisitionError(
-                        f"Profile '{other_p}' (PID {pid_s}) is currently active in shared mode (~/.gemini). "
-                        f"Run `agyp {summary.name}` (isolated mode) to use it concurrently.",
-                        holder=holder,
-                    ) from exc
+                    use_file_auth = True
+                    file_lease_mode = "unified_shared"
             else:
                 try:
+                    all_sessions = self.lease_registry.list_active_sessions()
                     shared_sessions = [
-                        s
-                        for s in self.lease_registry.list_active_sessions()
-                        if s.get("mode") in ("unified", "login")
+                        s for s in all_sessions if s.get("mode") in ("unified", "login")
                     ]
                     diff = [s for s in shared_sessions if s.get("profile") != summary.name]
-                    if diff:
-                        other_p = diff[0].get("profile", "unknown")
-                        pids = ", ".join(str(s.get("pid", "?")) for s in diff)
-                        raise LockAcquisitionError(
-                            f"Profile '{other_p}' (PID {pids}) is currently active in {diff[0].get('mode')} mode (~/.gemini). "
-                            f"Run `agyp {summary.name}` (isolated mode) or press Tab -> Isolated to run both concurrently.",
-                            holder=diff[0],
-                        )
-                    login_sess = [s for s in shared_sessions if s.get("mode") == "login"]
-                    if login_sess:
-                        raise LockAcquisitionError(
-                            f"Profile '{summary.name}' is currently signing in "
-                            f"(PID {login_sess[0].get('pid', '?')}). Wait for login to finish.",
-                            holder=login_sess[0],
-                        )
-
-                    profile_tok = self.cred_store.get_profile_token(summary.name)
-                    fresh = not profile_tok and not self.token_mgr.has_local_token_files(profile_dir)
-
-                    if shared_sessions and fresh:
-                        raise LockAcquisitionError(
-                            f"Profile '{summary.name}' is signing in for the first time "
-                            f"(PID {shared_sessions[0].get('pid', '?')}). Wait for sign-in to complete.",
-                            holder=shared_sessions[0],
-                        )
-
-                    is_primary = len(shared_sessions) == 0
-                    if is_primary:
-                        self.recovery_mgr.recover_if_interrupted()
-                        self.recovery_mgr.begin_transaction(summary.name, launch_mode)
-                        if profile_tok:
-                            tok_email = extract_email(profile_tok)
-                            if summary.email and tok_email and tok_email != summary.email.lower():
-                                raise RuntimeError(
-                                    f"Credential identity mismatch for '{summary.name}': "
-                                    f"token is {tok_email}, expected {summary.email}."
-                                )
-                            self.cred_store.set_global_agy_token(profile_tok)
-                        else:
-                            self.cred_store.delete_global_agy_token()
-                            stale_token = self.cred_store.get_global_agy_token()
-
-                    lease = self.lease_registry.acquire_lease(summary.name, launch_mode)
-                    if is_primary:
-                        self.swap_in_unified(profile_dir)
-                    env = dict(os.environ)
-
-                    if fresh:
-                        self.platform.setup_private_browser_env(env, shim_dir)
-
-                    self.config_mgr.set_selected_profile(summary.name)
-                    self.store.save_meta(
-                        summary.name, last_used=datetime.now(timezone.utc).isoformat()
+                    other_tx = self._is_tx_alive_for_other_profile(summary.name)
+                    same_shared_active = any(
+                        s.get("profile") == summary.name and s.get("mode") == "unified_shared"
+                        for s in all_sessions
                     )
+                    if diff or other_tx is not None or same_shared_active:
+                        use_file_auth = True
+                        file_lease_mode = "unified_shared"
+                    else:
+                        login_sess = [s for s in shared_sessions if s.get("mode") == "login"]
+                        if login_sess:
+                            raise LockAcquisitionError(
+                                f"Profile '{summary.name}' is currently signing in "
+                                f"(PID {login_sess[0].get('pid', '?')}). Wait for login to finish.",
+                                holder=login_sess[0],
+                            )
+
+                        profile_tok = self.cred_store.get_profile_token(summary.name)
+                        fresh = not profile_tok and not self.token_mgr.has_local_token_files(profile_dir)
+
+                        if shared_sessions and fresh:
+                            raise LockAcquisitionError(
+                                f"Profile '{summary.name}' is signing in for the first time "
+                                f"(PID {shared_sessions[0].get('pid', '?')}). Wait for sign-in to complete.",
+                                holder=shared_sessions[0],
+                            )
+
+                        is_primary = len(shared_sessions) == 0
+                        if is_primary:
+                            self.recovery_mgr.recover_if_interrupted()
+                            self.recovery_mgr.begin_transaction(summary.name, launch_mode)
+                            if profile_tok:
+                                tok_email = extract_email(profile_tok)
+                                if summary.email and tok_email and tok_email != summary.email.lower():
+                                    raise RuntimeError(
+                                        f"Credential identity mismatch for '{summary.name}': "
+                                        f"token is {tok_email}, expected {summary.email}."
+                                    )
+                                self.cred_store.set_global_agy_token(profile_tok)
+                            else:
+                                self.cred_store.delete_global_agy_token()
+                                stale_token = self.cred_store.get_global_agy_token()
+
+                        lease = self.lease_registry.acquire_lease(summary.name, launch_mode)
+                        if is_primary:
+                            self.swap_in_unified(profile_dir)
+                        env = self._build_primary_unified_env()
+
+                        if fresh:
+                            self.platform.setup_private_browser_env(env, shim_dir)
+
+                        self.config_mgr.set_selected_profile(summary.name)
+                        self.store.save_meta(
+                            summary.name, last_used=datetime.now(timezone.utc).isoformat()
+                        )
                 except Exception:
                     shutil.rmtree(shim_dir, ignore_errors=True)
                     if lease is not None:
@@ -464,12 +554,80 @@ class SessionManager:
                 finally:
                     tx_lock.release()
 
+        if use_file_auth:
+            # Isolated OR unified_shared mode: per-profile file token storage -> fully parallel across all accounts!
+            prof_lock = GlobalAuthLock(
+                self.paths.locks_dir / f"prof_{summary.name}.lock",
+                profile_name=summary.name,
+                phase="transition",
+            )
+            prof_lock.acquire(timeout=2.0)
+            try:
+                existing_file_sessions = [
+                    s
+                    for s in self.lease_registry.list_active_sessions()
+                    if s.get("profile") == summary.name and s.get("mode") != "unified"
+                ]
+                login_same = [s for s in existing_file_sessions if s.get("mode") == "login"]
+                if login_same:
+                    raise LockAcquisitionError(
+                        f"Profile '{summary.name}' is currently signing in "
+                        f"(PID {login_same[0].get('pid', '?')}). Wait for login to finish.",
+                        holder=login_same[0],
+                    )
+
+                profile_tok = self.cred_store.get_profile_token(summary.name)
+                fresh = not profile_tok and not self.token_mgr.has_local_token_files(profile_dir)
+
+                if existing_file_sessions and fresh:
+                    raise LockAcquisitionError(
+                        f"Profile '{summary.name}' is signing in for the first time "
+                        f"(PID {existing_file_sessions[0].get('pid', '?')}). Wait for sign-in to complete.",
+                        holder=existing_file_sessions[0],
+                    )
+
+                if file_lease_mode == "unified_shared":
+                    fallback_sync_rels = self.setup_shared_gemini_links(profile_dir)
+                elif not any(
+                    s.get("mode") == "unified_shared" for s in existing_file_sessions
+                ):
+                    self.unlink_shared_gemini_links(profile_dir)
+
+                if not existing_file_sessions:
+                    if profile_tok:
+                        tok_email = extract_email(profile_tok)
+                        if summary.email and tok_email and tok_email != summary.email.lower():
+                            raise RuntimeError(
+                                f"Credential identity mismatch for '{summary.name}': "
+                                f"token is {tok_email}, expected {summary.email}."
+                            )
+                        self.token_mgr.seed_local_token_file(profile_dir, profile_tok)
+                    self.token_mgr.preseed_agy_slots(profile_dir)
+
+                lease = self.lease_registry.acquire_lease(summary.name, file_lease_mode)
+                env = self.platform.build_isolated_env(os.environ, profile_dir)
+                env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+                if fresh:
+                    self.platform.setup_private_browser_env(env, shim_dir)
+
+                self.config_mgr.set_selected_profile(summary.name)
+                self.store.save_meta(
+                    summary.name, last_used=datetime.now(timezone.utc).isoformat()
+                )
+            except Exception:
+                shutil.rmtree(shim_dir, ignore_errors=True)
+                if lease is not None:
+                    self.lease_registry.release_lease(lease)
+                raise
+            finally:
+                prof_lock.release()
+
         try:
             def _sync_loop() -> None:
                 while not stop_event.is_set():
                     try:
                         bound = self.store.load_meta(summary.name).get("email")
-                        if launch_mode != "unified":
+                        if use_file_auth:
                             _, email, _ = self.token_mgr.sync_local_file_to_profile(
                                 summary.name,
                                 bound_email=bound,
@@ -496,7 +654,7 @@ class SessionManager:
                 launched = True
                 if lease is not None:
                     self.lease_registry.update_child_pid(lease, pid)
-                if launch_mode == "unified" and not legacy_secondary:
+                if not use_file_auth and not legacy_secondary:
                     self.recovery_mgr.record_child_pid(pid)
 
             exit_code = launch_process(
@@ -515,7 +673,7 @@ class SessionManager:
             if lease is not None:
                 self.lease_registry.release_lease(lease)
 
-            if launch_mode != "unified":
+            if use_file_auth:
                 prof_exit_lock = GlobalAuthLock(
                     self.paths.locks_dir / f"prof_{summary.name}.lock",
                     profile_name=summary.name,
@@ -523,13 +681,13 @@ class SessionManager:
                 )
                 prof_exit_lock.acquire(timeout=2.0)
                 try:
-                    remaining_iso = [
+                    remaining_file_sessions = [
                         s
                         for s in self.lease_registry.list_active_sessions()
                         if s.get("profile") == summary.name and s.get("mode") != "unified"
                     ]
                     if launched:
-                        if not remaining_iso:
+                        if not remaining_file_sessions:
                             self.token_mgr.harvest_newest_token_files(profile_dir, session_start_ts)
                         try:
                             bound = self.store.load_meta(summary.name).get("email")
@@ -541,6 +699,19 @@ class SessionManager:
                                 self.store.save_meta(summary.name, email=email)
                         except Exception as exc:
                             _log.warning("Final local token sync failed for '%s': %s", summary.name, exc)
+
+                        if file_lease_mode == "unified_shared" and not remaining_file_sessions:
+                            u_home = self.unified_home()
+                            for rel in fallback_sync_rels:
+                                self._safe_sync_tree(
+                                    profile_dir / rel, u_home / rel, overwrite_existing=False
+                                )
+                            self._sync_cli_state_files(
+                                profile_dir / ".gemini" / "antigravity-cli",
+                                u_home / ".gemini" / "antigravity-cli",
+                                overwrite_existing=True,
+                                only_if_newer=True,
+                            )
 
                         cur_email = self.profile_mgr.get_profile_email(summary.name)
                         if not cur_email and self.token_mgr.has_local_token_files(profile_dir):
@@ -702,6 +873,7 @@ class SessionManager:
                 )
 
             env = self.platform.build_isolated_env(os.environ, profile_dir)
+            env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
             browser_isolated = self.platform.setup_private_browser_env(env, shim_dir)
             browser_warning: str | None = None
             if not browser_isolated:

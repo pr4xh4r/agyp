@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import threading
@@ -14,6 +15,7 @@ from typing import Any
 from agyp.paths import AppPaths
 from agyp.permissions import (
     atomic_write_json,
+    is_link_or_junction,
     restrict_dir_permissions,
     safe_rename,
     safe_rmtree,
@@ -238,12 +240,16 @@ class ProfileStore:
         if not pdir.is_dir():
             return 0
         total = 0
-        for item in pdir.rglob("*"):
-            try:
-                if item.is_file() and not item.is_symlink():
-                    total += item.stat().st_size
-            except OSError:
-                pass
+        for root_str, dirs, files in os.walk(pdir, followlinks=False):
+            root_path = Path(root_str)
+            dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
+            for fname in files:
+                item = root_path / fname
+                try:
+                    if not is_link_or_junction(item) and item.is_file():
+                        total += item.stat().st_size
+                except OSError:
+                    pass
         return total
 
 
@@ -354,7 +360,12 @@ class ProfileManager:
 
         src_dir = self.paths.profile_dir(src_safe)
         dst_dir = self.paths.profile_dir(dst_safe)
-        shutil.copytree(src_dir, dst_dir, symlinks=True, ignore_dangling_symlinks=True)
+
+        def _ignore_links(directory: str, names: list[str]) -> list[str]:
+            base = Path(directory)
+            return [n for n in names if is_link_or_junction(base / n)]
+
+        shutil.copytree(src_dir, dst_dir, symlinks=True, ignore_dangling_symlinks=True, ignore=_ignore_links)
         restrict_dir_permissions(dst_dir)
 
         stripped = self.token_mgr.strip_auth_files(dst_dir)

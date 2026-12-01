@@ -122,52 +122,55 @@ class TestSessionAndCli(unittest.TestCase):
     def test_cli_end_to_end_commands(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            container, _ = make_container(root)
-            agy_exe = create_mock_agy(root)
+            real_env_home = root / "user_home"
+            real_env_home.mkdir()
+            with patch.dict(os.environ, {"HOME": str(real_env_home)}, clear=False):
+                container, _ = make_container(root)
+                agy_exe = create_mock_agy(root)
 
-            def _run(*argv: str) -> tuple[int, str]:
-                buf = io.StringIO()
-                with redirect_stdout(buf):
-                    code = run_cli(list(argv), container=container)
-                return code, buf.getvalue()
+                def _run(*argv: str) -> tuple[int, str]:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        code = run_cli(list(argv), container=container)
+                    return code, buf.getvalue()
 
-            self.assertEqual(_run("--version")[0], 0)
-            self.assertEqual(_run("add", "p1")[0], 0)
-            self.assertEqual(_run("add", "p2")[0], 0)
-            self.assertEqual(_run("use", "p1")[0], 0)
-            self.assertEqual(_run("config", "set", "agy-path", str(agy_exe))[0], 0)
+                self.assertEqual(_run("--version")[0], 0)
+                self.assertEqual(_run("add", "p1")[0], 0)
+                self.assertEqual(_run("add", "p2")[0], 0)
+                self.assertEqual(_run("use", "p1")[0], 0)
+                self.assertEqual(_run("config", "set", "agy-path", str(agy_exe))[0], 0)
 
-            container.cred_store.set_profile_token("p1", make_token_json("p1@example.com"))
-            code, out = _run("--json", "list", "--cached")
-            self.assertEqual(code, 0)
-            listed = json.loads(out)
-            self.assertEqual([x["name"] for x in listed], ["p1", "p2"])
-            self.assertTrue(listed[0]["selected"])
+                container.cred_store.set_profile_token("p1", make_token_json("p1@example.com"))
+                code, out = _run("--json", "list", "--cached")
+                self.assertEqual(code, 0)
+                listed = json.loads(out)
+                self.assertEqual([x["name"] for x in listed], ["p1", "p2"])
+                self.assertTrue(listed[0]["selected"])
 
-            self.assertEqual(_run("--json", "info", "p1", "--cached")[0], 0)
-            self.assertEqual(_run("quota", "--cached")[0], 0)
-            self.assertEqual(_run("--json", "doctor")[0], 0)
-            self.assertEqual(_run("where")[0], 0)
-            self.assertEqual(_run("status")[0], 0)
-            self.assertEqual(_run("rename", "p2", "work")[0], 0)
-            self.assertEqual(_run("duplicate", "p1", "p3")[0], 0)
-            self.assertEqual(_run("backup", "p1")[0], 0)
-            self.assertEqual(_run("restore", "p1")[0], 0)
-            self.assertEqual(_run("reset-auth", "p1")[0], 0)
-            self.assertEqual(_run("delete", "p3", "--yes")[0], 0)
+                self.assertEqual(_run("--json", "info", "p1", "--cached")[0], 0)
+                self.assertEqual(_run("quota", "--cached")[0], 0)
+                self.assertEqual(_run("--json", "doctor")[0], 0)
+                self.assertEqual(_run("where")[0], 0)
+                self.assertEqual(_run("status")[0], 0)
+                self.assertEqual(_run("rename", "p2", "work")[0], 0)
+                self.assertEqual(_run("duplicate", "p1", "p3")[0], 0)
+                self.assertEqual(_run("backup", "p1")[0], 0)
+                self.assertEqual(_run("restore", "p1")[0], 0)
+                self.assertEqual(_run("reset-auth", "p1")[0], 0)
+                self.assertEqual(_run("delete", "p3", "--yes")[0], 0)
 
-            # Isolated launch stays lock-free even when another profile holds shared auth.lock,
-            # while conflicting unified launch produces clean non-zero error
-            lock = GlobalAuthLock(container.paths.auth_lock_file, profile_name="other")
-            lock.acquire()
-            try:
-                c_iso, _ = _run("p1")
-                self.assertEqual(c_iso, 0)
-                c_uni, out_uni = _run("switch", "p1", "--mode", "unified")
-                self.assertEqual(c_uni, 1)
-                self.assertIn("isolated", out_uni.lower())
-            finally:
-                lock.release()
+                # Both isolated and unified launches stay usable when another profile holds auth.lock:
+                # unified uses shared ~/.gemini storage with isolated per-profile file auth.
+                lock = GlobalAuthLock(container.paths.auth_lock_file, profile_name="other")
+                lock.acquire()
+                try:
+                    c_iso, _ = _run("p1")
+                    self.assertEqual(c_iso, 0)
+                    c_uni, _ = _run("switch", "p1", "--mode", "unified")
+                    self.assertEqual(c_uni, 0)
+                    self.assertTrue((real_env_home / ".gemini" / "config").is_dir())
+                finally:
+                    lock.release()
 
     def test_login_success_mismatch_and_switch_flag_forwarding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -533,10 +536,18 @@ class TestSessionAndCli(unittest.TestCase):
                     self.assertTrue((container.paths.profile_dir("p2") / TOKEN_RELPATHS[0]).is_file())
                     self.assertTrue((container.paths.profile_dir("p3") / TOKEN_RELPATHS[0]).is_file())
 
-                    # 3. Switching to DIFFERENT profile p3 in unified mode while p1 holds unified -> BLOCKS cleanly
-                    with self.assertRaises(LockAcquisitionError) as lk_err:
-                        container.session_mgr.launch_profile("p3", mode="unified")
-                    self.assertIn("isolated", str(lk_err.exception).lower())
+                    # 3. Launching DIFFERENT profile p3 in unified mode while p1 holds unified
+                    #    shares ~/.gemini storage with isolated per-profile auth (never clobbers p1!)
+                    c3_uni, _ = container.session_mgr.launch_profile("p3", mode="unified")
+                    self.assertEqual(c3_uni, 0)
+                    self.assertEqual(container.cred_store.get_global_agy_token(), p1_tok)
+                    self.assertTrue((container.paths.profile_dir("p3") / ".gemini" / "config").exists())
+                    self.assertEqual(
+                        json.loads(
+                            (container.paths.profile_dir("p3") / TOKEN_RELPATHS[0]).read_text(encoding="utf-8")
+                        ),
+                        json.loads(p3_tok),
+                    )
 
                     # 4. Opening SAME profile p1 in unified terminal #2 -> SUCCEEDS & survives T1 exiting first
                     th_u2 = threading.Thread(target=_run, args=("p1", "unified"))
@@ -559,7 +570,7 @@ class TestSessionAndCli(unittest.TestCase):
                     self.assertFalse(container.paths.active_tx_file.exists())
 
                 # 5. Legacy GlobalAuthLock held for p1 lets ANY profile run in isolated mode,
-                #    same profile p1 join in unified mode, and blocks different profile p2 in unified mode
+                #    same profile p1 join in unified mode, and different profile p2 share ~/.gemini in unified mode
                 legacy_lock = GlobalAuthLock(container.paths.auth_lock_file, profile_name="p1")
                 legacy_lock.acquire()
                 try:
@@ -570,12 +581,109 @@ class TestSessionAndCli(unittest.TestCase):
                         self.assertEqual(c_leg_iso, 0)
                         c_leg_uni, _ = container.session_mgr.launch_profile("p1", mode="unified")
                         self.assertEqual(c_leg_uni, 0)
-                        with self.assertRaises(LockAcquisitionError):
-                            container.session_mgr.launch_profile("p2", mode="unified")
+                        c_leg_shared, _ = container.session_mgr.launch_profile("p2", mode="unified")
+                        self.assertEqual(c_leg_shared, 0)
+                        self.assertEqual(container.cred_store.get_global_agy_token(), p1_tok)
                     container.cred_store.set_global_agy_token(orig)
                     container.paths.active_tx_file.unlink(missing_ok=True)
                 finally:
                     legacy_lock.release()
+
+    def test_unified_shared_storage_unlink_delete_and_nested_escape(self) -> None:
+        from agyp.permissions import is_link_or_junction
+        from agyp.quota import QuotaResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_env_home = root / "user_home"
+            real_env_home.mkdir()
+            with patch.dict(os.environ, {"HOME": str(real_env_home)}, clear=False):
+                container, _ = make_container(root)
+                agy_exe = create_mock_agy(root)
+                container.config_mgr.set("agy_path", str(agy_exe))
+
+                container.profile_mgr.add_profile("p1")
+                container.profile_mgr.add_profile("p2")
+                p1_tok = make_token_json("p1@example.com", access_token="ya29.p1")
+                p2_tok = make_token_json("p2@example.com", access_token="ya29.p2")
+                container.cred_store.set_profile_token("p1", p1_tok)
+                container.cred_store.set_profile_token("p2", p2_tok)
+
+                shared_conv = real_env_home / ".gemini" / "antigravity-cli" / "conversations" / "chat1.pb"
+                shared_conv.parent.mkdir(parents=True, exist_ok=True)
+                shared_conv.write_text("shared-history-1", encoding="utf-8")
+
+                # Simulate TUI Tab toggle to unified (updates .state.json launch_mode, not config.json)
+                container.config_mgr.set_launch_mode("unified")
+
+                # Simulate p1 actively holding unified lease
+                lease_p1 = container.session_mgr.lease_registry.acquire_lease("p1", "unified")
+                try:
+                    # 1. `agyp next` keeps mode=unified instead of forcing isolated
+                    q_map = {
+                        "p1": QuotaResult(profile="p1", status="EXHAUSTED", source="live", gemini_5h={"pct": 5}, claude_5h={"pct": 5}),
+                        "p2": QuotaResult(profile="p2", status="AVAILABLE", source="live", gemini_5h={"pct": 95}, claude_5h={"pct": 95}),
+                    }
+                    with patch.object(container.quota_mgr, "batch_get_quotas", return_value=q_map):
+                        buf = io.StringIO()
+                        with redirect_stdout(buf):
+                            code_next = run_cli(["next", "--dry-run", "--json"], container=container)
+                        self.assertEqual(code_next, 0)
+                        self.assertEqual(json.loads(buf.getvalue())["mode"], "unified")
+
+                    # 2. Direct `agyp p2` respects TUI launch_mode=unified and shares ~/.gemini storage
+                    def _launch_shared(executable, args, cwd, env, on_spawn=None):
+                        conv_path = Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "conversations" / "chat1.pb"
+                        self.assertEqual(conv_path.read_text(encoding="utf-8"), "shared-history-1")
+                        (conv_path.parent / "chat2.pb").write_text("from-p2", encoding="utf-8")
+                        self.assertEqual(env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
+                        return 0
+
+                    with patch("agyp.session.launch_process", side_effect=_launch_shared):
+                        with redirect_stdout(io.StringIO()):
+                            code_p2 = run_cli(["p2"], container=container)
+                    self.assertEqual(code_p2, 0)
+                    self.assertEqual(
+                        (shared_conv.parent / "chat2.pb").read_text(encoding="utf-8"),
+                        "from-p2",
+                    )
+                finally:
+                    container.session_mgr.lease_registry.release_lease(lease_p1)
+
+                # 3. Switching p2 explicitly to isolated unlinks shared dirs without deleting user_home data
+                p2_conv_dir = container.paths.profile_dir("p2") / ".gemini" / "antigravity-cli" / "conversations"
+                if os.name != "nt":
+                    self.assertTrue(is_link_or_junction(p2_conv_dir))
+                with patch("agyp.session.launch_process", return_value=0):
+                    with redirect_stdout(io.StringIO()):
+                        c_iso = run_cli(["switch", "p2", "--mode", "isolated"], container=container)
+                self.assertEqual(c_iso, 0)
+                self.assertFalse(is_link_or_junction(p2_conv_dir))
+                self.assertTrue(shared_conv.is_file())
+                self.assertTrue((shared_conv.parent / "chat2.pb").is_file())
+
+                # 4. Re-link p2 via unified_shared and verify delete_profile never deletes user_home data
+                container.session_mgr.setup_shared_gemini_links(container.paths.profile_dir("p2"))
+                container.profile_mgr.delete_profile("p2")
+                self.assertTrue(shared_conv.is_file())
+                self.assertTrue((shared_conv.parent / "chat2.pb").is_file())
+
+                # 5. Running unified from inside a nested isolated agy terminal escapes to system_home
+                nested_home = container.paths.profile_dir("p1")
+                with patch.dict(
+                    os.environ,
+                    {"HOME": str(nested_home), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"},
+                    clear=False,
+                ):
+                    with patch("agyp.paths.get_system_home", return_value=real_env_home):
+                        nested_container, _ = make_container(root)
+                        nested_container.config_mgr.set("agy_path", str(agy_exe))
+                        out_file = root / "nested_unified.json"
+                        with patch.dict(os.environ, {"AGYP_TEST_OUTPUT": str(out_file)}, clear=False):
+                            c_nest, _ = nested_container.session_mgr.launch_profile("p1", mode="unified")
+                        self.assertEqual(c_nest, 0)
+                        rec = json.loads(out_file.read_text(encoding="utf-8"))
+                        self.assertEqual(Path(rec["HOME"]).resolve(), real_env_home.resolve())
 
 
 if __name__ == "__main__":

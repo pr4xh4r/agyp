@@ -126,9 +126,89 @@ def atomic_write_json(path: Path, data: Any, restrict: bool = False) -> None:
     )
 
 
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if `path` is a symlink or a Windows directory junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+        except OSError:
+            return False
+    return False
+
+
+def unlink_link_or_junction(path: Path) -> bool:
+    """Safely remove a symlink or Windows junction without deleting target contents."""
+    try:
+        if path.is_symlink():
+            path.unlink()
+            return True
+        if os.name == "nt" and is_link_or_junction(path):
+            os.rmdir(path)
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def create_dir_link_or_junction(target: Path, link_path: Path) -> bool:
+    """Create a directory symlink (POSIX) or junction (Windows) from `link_path` to `target`."""
+    try:
+        if os.name == "nt":
+            import _winapi  # type: ignore[import-not-found]
+
+            create_junction = getattr(_winapi, "CreateJunction", None)
+            if create_junction is not None:
+                create_junction(str(target), str(link_path))
+                return True
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                shell=False,
+                creationflags=creation_flags,
+            )
+            return res.returncode == 0 and is_link_or_junction(link_path)
+        os.symlink(target, link_path, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        return False
+
+
+def strip_nested_links_and_junctions(root: Path) -> None:
+    """Unlink any symlinks or Windows junctions under `root` without descending into targets."""
+    if not root.exists() and not is_link_or_junction(root):
+        return
+    if is_link_or_junction(root):
+        unlink_link_or_junction(root)
+        return
+    if not root.is_dir():
+        return
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return
+    for entry in entries:
+        p = Path(entry.path)
+        if is_link_or_junction(p):
+            unlink_link_or_junction(p)
+        elif entry.is_dir(follow_symlinks=False):
+            strip_nested_links_and_junctions(p)
+
+
 def safe_rmtree(path: Path, retries: int = 4, delay: float = 0.2) -> None:
     """Remove a directory tree, retrying briefly on Windows transient file locks."""
-    if not path.exists():
+    if not path.exists() and not is_link_or_junction(path):
+        return
+    strip_nested_links_and_junctions(path)
+    if not path.exists() and not is_link_or_junction(path):
         return
     last_err: OSError | None = None
     for attempt in range(retries):

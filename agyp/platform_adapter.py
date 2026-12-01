@@ -152,6 +152,23 @@ class PlatformAdapter(ABC):
     def _fallback_agy_paths(self) -> list[Path]:
         """Return ordered fallback paths where `agy` may live."""
 
+    def _build_posix_home_env(
+        self,
+        base_env: Mapping[str, str],
+        target_home: Path,
+        create_xdg: bool = True,
+    ) -> dict[str, str]:
+        env = dict(base_env)
+        if create_xdg:
+            for sub in (".config", ".local/share", ".cache", ".local/state"):
+                (target_home / sub).mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(target_home)
+        env["XDG_CONFIG_HOME"] = str(target_home / ".config")
+        env["XDG_DATA_HOME"] = str(target_home / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(target_home / ".cache")
+        env["XDG_STATE_HOME"] = str(target_home / ".local" / "state")
+        return env
+
     @abstractmethod
     def build_isolated_env(
         self,
@@ -159,6 +176,14 @@ class PlatformAdapter(ABC):
         profile_dir: Path,
     ) -> dict[str, str]:
         """Return an isolated environment mapping pointing to `profile_dir`."""
+
+    @abstractmethod
+    def build_unified_env(
+        self,
+        base_env: Mapping[str, str],
+        unified_home: Path,
+    ) -> dict[str, str]:
+        """Return a unified environment pointing to `unified_home` without file-token override."""
 
     @abstractmethod
     def is_pid_running(self, pid: int) -> bool:
@@ -232,14 +257,15 @@ class LinuxPlatform(PlatformAdapter):
         base_env: Mapping[str, str],
         profile_dir: Path,
     ) -> dict[str, str]:
-        env = dict(base_env)
-        for sub in (".config", ".local/share", ".cache", ".local/state"):
-            (profile_dir / sub).mkdir(parents=True, exist_ok=True)
-        env["HOME"] = str(profile_dir)
-        env["XDG_CONFIG_HOME"] = str(profile_dir / ".config")
-        env["XDG_DATA_HOME"] = str(profile_dir / ".local" / "share")
-        env["XDG_CACHE_HOME"] = str(profile_dir / ".cache")
-        env["XDG_STATE_HOME"] = str(profile_dir / ".local" / "state")
+        return self._build_posix_home_env(base_env, profile_dir, create_xdg=True)
+
+    def build_unified_env(
+        self,
+        base_env: Mapping[str, str],
+        unified_home: Path,
+    ) -> dict[str, str]:
+        env = self._build_posix_home_env(base_env, unified_home, create_xdg=False)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
         return env
 
     def is_pid_running(self, pid: int) -> bool:
@@ -293,14 +319,15 @@ class MacOSPlatform(PlatformAdapter):
         base_env: Mapping[str, str],
         profile_dir: Path,
     ) -> dict[str, str]:
-        env = dict(base_env)
-        for sub in (".config", ".local/share", ".cache", ".local/state"):
-            (profile_dir / sub).mkdir(parents=True, exist_ok=True)
-        env["HOME"] = str(profile_dir)
-        env["XDG_CONFIG_HOME"] = str(profile_dir / ".config")
-        env["XDG_DATA_HOME"] = str(profile_dir / ".local" / "share")
-        env["XDG_CACHE_HOME"] = str(profile_dir / ".cache")
-        env["XDG_STATE_HOME"] = str(profile_dir / ".local" / "state")
+        return self._build_posix_home_env(base_env, profile_dir, create_xdg=True)
+
+    def build_unified_env(
+        self,
+        base_env: Mapping[str, str],
+        unified_home: Path,
+    ) -> dict[str, str]:
+        env = self._build_posix_home_env(base_env, unified_home, create_xdg=False)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
         return env
 
     def is_pid_running(self, pid: int) -> bool:
@@ -394,22 +421,40 @@ class WindowsPlatform(PlatformAdapter):
             candidates.append(Path(program_files) / "Antigravity" / "agy.exe")
         return candidates
 
+    def _build_win_home_env(
+        self,
+        base_env: Mapping[str, str],
+        target_home: Path,
+        create_dirs: bool = True,
+    ) -> dict[str, str]:
+        env = dict(base_env)
+        roaming = target_home / "AppData" / "Roaming"
+        local = target_home / "AppData" / "Local"
+        if create_dirs:
+            target_home.mkdir(parents=True, exist_ok=True)
+            roaming.mkdir(parents=True, exist_ok=True)
+            local.mkdir(parents=True, exist_ok=True)
+
+        env["USERPROFILE"] = str(target_home)
+        env["HOME"] = str(target_home)
+        env["APPDATA"] = str(roaming)
+        env["LOCALAPPDATA"] = str(local)
+        return env
+
     def build_isolated_env(
         self,
         base_env: Mapping[str, str],
         profile_dir: Path,
     ) -> dict[str, str]:
-        env = dict(base_env)
-        roaming = profile_dir / "AppData" / "Roaming"
-        local = profile_dir / "AppData" / "Local"
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        roaming.mkdir(parents=True, exist_ok=True)
-        local.mkdir(parents=True, exist_ok=True)
+        return self._build_win_home_env(base_env, profile_dir, create_dirs=True)
 
-        env["USERPROFILE"] = str(profile_dir)
-        env["HOME"] = str(profile_dir)
-        env["APPDATA"] = str(roaming)
-        env["LOCALAPPDATA"] = str(local)
+    def build_unified_env(
+        self,
+        base_env: Mapping[str, str],
+        unified_home: Path,
+    ) -> dict[str, str]:
+        env = self._build_win_home_env(base_env, unified_home, create_dirs=False)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
         return env
 
     def is_pid_running(self, pid: int) -> bool:

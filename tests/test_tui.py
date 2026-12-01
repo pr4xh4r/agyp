@@ -175,21 +175,29 @@ class TestTuiBufferAndInput(unittest.TestCase):
             self.assertIn("▲", rendered)
             self.assertIn("▼", rendered)
 
-    def test_tui_auto_switches_different_profile_to_isolated_when_unified_held(self) -> None:
+    def test_tui_keeps_unified_when_another_profile_holds_unified(self) -> None:
         import tempfile
         from pathlib import Path
         from agyp.quota import QuotaResult
 
         class _ScriptedReader(InputReader):
-            def __init__(self, script: list[str | tuple[str, int, int]]) -> None:
+            def __init__(
+                self,
+                script: list[str | tuple[str, int, int]],
+                prompts: list[str] | None = None,
+            ) -> None:
                 super().__init__()
                 self._script = list(script)
+                self._prompts = list(prompts or [])
 
             def get_key(self) -> str | tuple[str, int, int]:
                 return self._script.pop(0) if self._script else "quit"
 
             def notify_tick(self) -> None:
                 return None
+
+            def prompt_input(self, _prompt: str) -> str:
+                return self._prompts.pop(0) if self._prompts else ""
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -216,7 +224,7 @@ class TestTuiBufferAndInput(unittest.TestCase):
                     r1.close()
                     self.assertEqual((sel1, mode1), ("p10", "unified"))
 
-                    # Picking different profile p4 while p10 holds unified auto-switches p4 to isolated
+                    # Picking different profile p4 while p10 holds unified keeps unified (shared storage)
                     r2 = _ScriptedReader(["down", "enter"])
                     buf2 = io.StringIO()
                     with redirect_stdout(buf2):
@@ -224,8 +232,17 @@ class TestTuiBufferAndInput(unittest.TestCase):
                             container, r2, ["p10", "p4"], launch_mode="unified", plain=True
                         )
                     r2.close()
-                    self.assertEqual((sel2, mode2), ("p4", "isolated"))
-                    self.assertIn("Isolated mode", buf2.getvalue())
+                    self.assertEqual((sel2, mode2), ("p4", "unified"))
+                    self.assertIn("share ~/.gemini storage", buf2.getvalue())
+
+                    # Creating a new profile while p10 holds unified also keeps unified
+                    r3 = _ScriptedReader(["down", "down", "enter", "enter"], prompts=["p12"])
+                    with redirect_stdout(io.StringIO()):
+                        sel3, mode3 = interactive_menu(
+                            container, r3, ["p10", "p4"], launch_mode="unified", plain=True
+                        )
+                    r3.close()
+                    self.assertEqual((sel3, mode3), ("p12", "unified"))
             finally:
                 container.session_mgr.lease_registry.release_lease(lease)
 

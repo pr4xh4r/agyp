@@ -666,7 +666,7 @@ def show_community(reader: InputReader, plain: bool = False) -> None:
 def ask_mode(reader: InputReader, plain: bool = False) -> str:
     options = [
         ("isolated", "Isolated", "(Incognito) · Each profile 100% separate · clean history & tokens"),
-        ("unified", "Unified", "Shared history in ~/.gemini · token-only swap"),
+        ("unified", "Unified", "Shared storage in ~/.gemini · isolated per-account auth"),
         ("community", "", ""),
         ("quit", "", ""),
     ]
@@ -952,7 +952,11 @@ def interactive_menu(
                                 )
                             if mode == "main" and opt in active_counts:
                                 mset = active_modes.get(opt, set())
-                                m_lbl = "unified" if "unified" in mset else "active"
+                                m_lbl = (
+                                    "unified"
+                                    if ("unified" in mset or "unified_shared" in mset)
+                                    else "active"
+                                )
                                 c_lbl = f"×{active_counts[opt]}" if active_counts[opt] > 1 else ""
                                 active_tag = f" {C_GREEN}● {m_lbl}{c_lbl}{C_RESET}"
                             else:
@@ -986,8 +990,8 @@ def interactive_menu(
                             if ap != sel_p and ("unified" in mset or "login" in mset)
                         )
                         reset_hint = (
-                            f"\n {C_YELLOW}ℹ{C_RESET} {C_GRAY}'{holder_p}' holds ~/.gemini (unified); "
-                            f"'{sel_p}' will launch in Isolated mode.{C_RESET}"
+                            f"\n {C_YELLOW}ℹ{C_RESET} {C_GRAY}'{holder_p}' holds ~/.gemini (primary); "
+                            f"'{sel_p}' will share ~/.gemini storage with isolated auth.{C_RESET}"
                         )
                     sel_q = container.quota_mgr.get_cached_mem(sel_p)
                     if sel_q and not sel_q.failed:
@@ -1046,17 +1050,8 @@ def interactive_menu(
                     n = len(profiles)
                     if current_idx < n:
                         chosen_prof = profiles[current_idx]
-                        eff_launch_mode = (
-                            "isolated"
-                            if launch_mode == "unified"
-                            and any(
-                                ap != chosen_prof and ("unified" in mset or "login" in mset)
-                                for ap, mset in active_modes.items()
-                            )
-                            else launch_mode
-                        )
                         reader.drain()
-                        return chosen_prof, eff_launch_mode
+                        return chosen_prof, launch_mode
                     if current_idx == n:
                         mode = "create"
                         current_idx = 0
@@ -1117,16 +1112,7 @@ def interactive_menu(
                             print(f"\n {C_YELLOW}Profile '{choice}' already exists.{C_RESET}")
                             time.sleep(1.2)
                             continue
-                        eff_new_mode = (
-                            "isolated"
-                            if launch_mode == "unified"
-                            and any(
-                                ap != choice and ("unified" in mset or "login" in mset)
-                                for ap, mset in active_modes.items()
-                            )
-                            else launch_mode
-                        )
-                        return choice, eff_new_mode
+                        return choice, launch_mode
                     mode = "main"
                     current_idx = 0
 

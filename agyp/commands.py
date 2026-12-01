@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform as py_platform
 import sys
 import zipfile
@@ -22,7 +23,7 @@ from agyp.colors import (
 )
 from agyp.container import AppContainer
 from agyp.locking import LockAcquisitionError
-from agyp.permissions import check_dir_permissions, restrict_file_permissions
+from agyp.permissions import check_dir_permissions, is_link_or_junction, restrict_file_permissions
 from agyp.quota import (
     color_quota_pct,
     format_quota_4col,
@@ -65,7 +66,7 @@ def print_help(no_color: bool = False) -> None:
     print(_c("Usage:\n", C_WHITE, no_color))
     lines = [
         ("agyp", "Launch interactive profile manager"),
-        ("agyp <profile> [args...]", "Launch profile directly in isolated mode"),
+        ("agyp <profile> [args...]", "Launch profile directly (uses active mode)"),
         ("agyp next [--claude|--gemini] [--dry-run]", "Auto-switch to highest-quota profile"),
         ("agyp switch <profile> [--mode m] [-- args]", "Switch profile with explicit mode/cwd"),
         ("agyp list [--refresh|--cached]", "List profiles with 4-column live quotas"),
@@ -533,9 +534,17 @@ def cmd_backup(container: AppContainer, profile: str, no_color: bool = False) ->
     pdir = s.profile_dir
 
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for item in pdir.rglob("*"):
-            if item.is_file() and not item.is_symlink() and item.name not in _EXCLUDED_TOKEN_FILENAMES:
-                zf.write(item, arcname=str(item.relative_to(pdir)))
+        for root_str, dirs, files in os.walk(pdir, followlinks=False):
+            root_path = Path(root_str)
+            dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
+            for fname in files:
+                item = root_path / fname
+                if (
+                    item.is_file()
+                    and not is_link_or_junction(item)
+                    and item.name not in _EXCLUDED_TOKEN_FILENAMES
+                ):
+                    zf.write(item, arcname=str(item.relative_to(pdir)))
         meta_file = container.paths.profile_meta_file(s.name)
         if meta_file.is_file():
             zf.write(meta_file, arcname=".agyp_profile_meta.json")
@@ -704,7 +713,7 @@ def cmd_launch(
         print(_c(f"Error: {exc}", C_RED, no_color))
         return 1
 
-    eff_mode = mode or container.config_mgr.get("default_mode") or "isolated"
+    eff_mode = mode or container.config_mgr.get_launch_mode()
     email = container.profile_mgr.get_profile_email(safe) if container.store.exists(safe) else None
     email_tag = (
         f"  [{_c(email, C_CYAN, no_color)}]"
@@ -715,8 +724,6 @@ def cmd_launch(
         f"\n{_c(f'Switching to profile {safe!r}', C_BLUE, no_color)}{email_tag}"
         f"  [{_c(eff_mode, C_GREEN if eff_mode == 'isolated' else C_YELLOW, no_color)}]"
     )
-    if eff_mode == "unified" and container.session_mgr.inside_agy_session():
-        print(_c("Warning: already inside an agy session; isolated mode recommended.", C_YELLOW, no_color))
 
     try:
         exit_code, dupes = container.session_mgr.launch_profile(
@@ -832,23 +839,6 @@ def cmd_next(
         return 1
 
     eff_mode = mode or container.config_mgr.get_launch_mode()
-    if mode is None and eff_mode == "unified":
-        shared_other = [
-            s
-            for s in container.session_mgr.lease_registry.list_active_sessions()
-            if s.get("mode") in ("unified", "login") and s.get("profile") != best.name
-        ]
-        if shared_other:
-            eff_mode = "isolated"
-        else:
-            tx = container.recovery_mgr.read_active_transaction()
-            if tx and tx.get("profile") and tx.get("profile") != best.name:
-                t_pid = int(tx.get("parent_pid") or tx.get("pid") or 0)
-                c_pid = int(tx.get("child_pid") or 0)
-                if (t_pid and container.platform.is_pid_running(t_pid)) or (
-                    c_pid and container.platform.is_pid_running(c_pid)
-                ):
-                    eff_mode = "isolated"
     q = quotas.get(best.name)
 
     def _pct_of(bucket: dict | None) -> int | None:
