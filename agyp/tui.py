@@ -36,7 +36,8 @@ from agyp.quota import (
     format_quota_4col,
     format_quota_resets,
 )
-from agyp.validation import sanitize_name
+from agyp.store import VALID_LAUNCH_MODES, suggest_project_name
+from agyp.validation import sanitize_name, sanitize_project_name
 from agyp.version import APP_NAME, VERSION
 
 if sys.platform != "win32":
@@ -338,6 +339,10 @@ class InputReader:
                     }.get(ch2, "other")
                 if ch == "\t":
                     return "tab"
+                if ch == "\x10":
+                    return "project_key"
+                if ch in ("p", "P"):
+                    return "project_key"
                 if ch == "\x12":
                     return "refresh"
                 if ch in ("\r", "\n"):
@@ -348,6 +353,10 @@ class InputReader:
                     return "escape"
                 if ch in ("\x08", "\x7f"):
                     return "backspace"
+                if ch == "/":
+                    return "filter_key"
+                if "1" <= ch <= "9":
+                    return ("digit", int(ch))
                 return "other"
 
             if self._tick_event.is_set():
@@ -370,6 +379,12 @@ class InputReader:
         if b0 == 9:  # \t (Tab)
             del self._rx_buf[0]
             return "tab"
+        if b0 == 16:  # \x10 (Ctrl+P)
+            del self._rx_buf[0]
+            return "project_key"
+        if b0 in (ord("p"), ord("P")):
+            del self._rx_buf[0]
+            return "project_key"
         if b0 == 18:  # \x12 (Ctrl+R)
             del self._rx_buf[0]
             return "refresh"
@@ -379,6 +394,12 @@ class InputReader:
         if b0 in (8, 127):
             del self._rx_buf[0]
             return "backspace"
+        if b0 == ord("/"):
+            del self._rx_buf[0]
+            return "filter_key"
+        if ord("1") <= b0 <= ord("9"):
+            del self._rx_buf[0]
+            return ("digit", b0 - ord("0"))
 
         if b0 != 27:  # non-ESC byte
             del self._rx_buf[0]
@@ -663,14 +684,18 @@ def show_community(reader: InputReader, plain: bool = False) -> None:
             return
 
 
-def ask_mode(reader: InputReader, plain: bool = False) -> str:
+def ask_mode(
+    reader: InputReader, plain: bool = False, initial_mode: str = "isolated"
+) -> str:
     options = [
         ("isolated", "Isolated", "(Incognito) · Each profile 100% separate · clean history & tokens"),
         ("unified", "Unified", "Shared storage in ~/.gemini · isolated per-account auth"),
+        ("project", "Project", "Shared per-project history (e.g. filo) · isolated per-account auth"),
         ("community", "", ""),
         ("quit", "", ""),
     ]
-    idx = 0
+    mode_keys = [o[0] for o in options]
+    idx = mode_keys.index(initial_mode) if initial_mode in mode_keys else 0
     while True:
         with TerminalBuffer(plain=plain) as tbuf:
             draw_header(plain=plain)
@@ -695,13 +720,22 @@ def ask_mode(reader: InputReader, plain: bool = False) -> str:
 
         while True:
             key = reader.get_key()
-            if key in ("tick", "other"):
+            if key in ("tick", "other", "project_key", "tab", "refresh", "filter_key"):
                 continue
             break
         if key == "up":
             idx = (idx - 1) % len(options)
         elif key == "down":
             idx = (idx + 1) % len(options)
+        elif key == "home":
+            idx = 0
+        elif key == "end":
+            idx = len(options) - 1
+        elif isinstance(key, tuple) and key[0] == "digit":
+            d = int(key[1])
+            if 1 <= d <= len(options):
+                idx = d - 1
+                key = "enter"
         elif isinstance(key, tuple) and key[0] == "click":
             clicked_idx = tbuf.row_map.get(key[1])
             if clicked_idx is not None:
@@ -729,12 +763,149 @@ def interactive_menu(
     profiles: list[str],
     launch_mode: str = "isolated",
     plain: bool = False,
+    start_with_mode_picker: bool = False,
 ) -> tuple[str | None, str]:
-    mode = "main"
+    mode = "choose_mode" if start_with_mode_picker else "main"
     selected_name = container.config_mgr.get_selected_profile()
     current_idx = profiles.index(selected_name) if selected_name in profiles else 0
     scroll_offset = 0
     options: list[str] = []
+    cwd = Path.cwd()
+    active_project: str | None = container.project_store.resolve_project_for_path(cwd)
+    suggested_project: str = suggest_project_name(cwd, stop_at=container.paths.system_home)
+    saved_projects_cache: list[dict[str, Any]] = []
+    visible_projects: list[dict[str, Any]] = []
+    project_actions: list[tuple[str, str]] = []
+    visible_profiles: list[str] = list(profiles)
+    filter_text: str = ""
+    pending_launch_profile: str | None = None
+    import_source_profile: str | None = None
+    project_pick_return_to: str = "main"
+
+    def _preferred_profile_name() -> str | None:
+        if launch_mode == "project" and active_project:
+            lp = container.project_store.get_last_profile(active_project)
+            if lp and lp in visible_profiles:
+                return lp
+        return selected_name if selected_name in visible_profiles else None
+
+    def _preferred_profile_idx() -> int:
+        pref = _preferred_profile_name()
+        return visible_profiles.index(pref) if pref in visible_profiles else 0
+
+    def _prompt_filter() -> str:
+        sys.stdout.write("\033[?1049l\033[?25h")
+        sys.stdout.flush()
+        try:
+            clear_screen()
+            draw_header(plain=plain)
+            prompt_msg = " Filter (empty to clear): " if plain else f" {C_CYAN}Filter{C_RESET} {C_GRAY}(empty to clear){C_RESET}: "
+            return reader.prompt_input(prompt_msg).strip()
+        except (EOFError, KeyboardInterrupt):
+            return ""
+        finally:
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+
+    def _is_at_system_home() -> bool:
+        try:
+            return cwd.resolve() == container.paths.system_home.resolve()
+        except OSError:
+            return False
+
+    def _suggest_project_folder(proj_name: str) -> Path:
+        sys_home = container.paths.system_home
+        for cand in (
+            sys_home / proj_name,
+            sys_home / "projects" / proj_name,
+            sys_home / "code" / proj_name,
+            sys_home / "dev" / proj_name,
+        ):
+            if cand.is_dir():
+                return cand
+        return sys_home / proj_name
+
+    def _prompt_project_folder(proj_name: str) -> Path | None:
+        default_dir = _suggest_project_folder(proj_name)
+        sys.stdout.write("\033[?1049l\033[?25h")
+        sys.stdout.flush()
+        try:
+            clear_screen()
+            draw_header(plain=plain)
+            print(f" {C_CYAN}Project:{C_RESET} {proj_name}")
+            print(f" {C_GRAY}Tip: Enter accepts [{default_dir}] (created if missing), Ctrl+C cancels{C_RESET}\n")
+            prompt_msg = f" Project folder [{default_dir}]: "
+            if not plain:
+                prompt_msg = f" {C_CYAN}Project folder{C_RESET} {C_GRAY}[{default_dir}]{C_RESET}: "
+            raw_dir = reader.prompt_input(prompt_msg)
+        except (EOFError, KeyboardInterrupt):
+            return None
+        finally:
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+        raw_clean = raw_dir.strip()
+        target = Path(raw_clean).expanduser() if raw_clean else default_dir
+        if not target.is_absolute():
+            target = cwd / target
+        try:
+            return target.resolve()
+        except OSError:
+            return target
+
+    def _prompt_and_save_project() -> str | None:
+        nonlocal active_project
+        at_home = _is_at_system_home()
+        sys.stdout.write("\033[?1049l\033[?25h")
+        sys.stdout.flush()
+        try:
+            clear_screen()
+            draw_header(plain=plain)
+            if not at_home:
+                print(f" {C_GRAY}Folder:{C_RESET} {cwd}")
+            print(f" {C_GRAY}Tip: press Enter to accept [{suggested_project}], or Ctrl+C to go back{C_RESET}\n")
+            prompt_msg = f" Project name [{suggested_project}]: "
+            if not plain:
+                prompt_msg = f" {C_CYAN}Project name{C_RESET} {C_GRAY}[{suggested_project}]{C_RESET}: "
+            raw = reader.prompt_input(prompt_msg)
+        except (EOFError, KeyboardInterrupt):
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+            return None
+        sys.stdout.write("\033[?1049h\033[?25l")
+        sys.stdout.flush()
+
+        candidate = raw.strip() or suggested_project
+        chosen = sanitize_project_name(candidate)
+        if not chosen:
+            print(
+                f"\n {C_RED}Invalid project name '{candidate}'. Use letters, numbers, '_', '-', spaces (no leading '-').{C_RESET}"
+            )
+            time.sleep(1.2)
+            return None
+
+        if at_home:
+            folder = _prompt_project_folder(chosen)
+            if folder is None:
+                return None
+            container.project_store.set_workspace_dir(chosen, folder)
+        else:
+            container.project_store.save_project(chosen, bind_path=cwd)
+        container.config_mgr.set_active_project(chosen)
+        active_project = chosen
+        return chosen
+
+    def _enter_project_picker(return_to: str | None = None) -> None:
+        nonlocal mode, current_idx, saved_projects_cache, project_pick_return_to, filter_text
+        if return_to is not None:
+            project_pick_return_to = return_to
+        filter_text = ""
+        saved_projects_cache = container.project_store.list_projects(include_disk=False)
+        mode = "project_pick"
+        if active_project:
+            names = [p["name"] for p in saved_projects_cache]
+            current_idx = (names.index(active_project) + 1) if active_project in names else 0
+        else:
+            current_idx = 0
 
     def _fast_email(p: str) -> str | None:
         pdir = container.paths.profile_dir(p)
@@ -823,23 +994,84 @@ def interactive_menu(
     _start_fetch(force_refresh=False)
 
     def build_options() -> None:
-        nonlocal options
+        nonlocal options, visible_profiles, visible_projects, project_actions
+        q_filter = filter_text.strip().lower()
         if mode == "main":
-            options = profiles + [
+            visible_profiles = (
+                [
+                    p
+                    for p in profiles
+                    if q_filter in p.lower() or q_filter in (email_cache.get(p) or "").lower()
+                ]
+                if q_filter
+                else list(profiles)
+            )
+            proj_lbl = (
+                f"{C_CYAN}◈ Project: {active_project}{C_RESET}"
+                if active_project
+                else f"{C_CYAN}◈ Name / Select Project{C_RESET}"
+            )
+            options = visible_profiles + [
                 "+ Add Profile",
                 "~ Rename Profile",
                 "- Delete Profile",
                 f"{C_JOIN}◆ Community{C_RESET}",
                 f"{C_GRAY}⇄ Switch Mode{C_RESET}",
+                proj_lbl,
                 f"{C_GRAY}✕ Quit{C_RESET}",
             ]
-        elif mode in ("delete", "rename"):
-            options = profiles + [f"{C_GRAY}← Back{C_RESET}"]
+        elif mode in ("delete", "rename", "project_import_prof"):
+            visible_profiles = list(profiles)
+            options = visible_profiles + [f"{C_GRAY}← Back{C_RESET}"]
         elif mode == "create":
             options = [f"{C_GREEN}› Enter Profile Name{C_RESET}", f"{C_GRAY}← Back{C_RESET}"]
+        elif mode == "project_pick":
+            visible_projects = (
+                [p for p in saved_projects_cache if q_filter in p["name"].lower()]
+                if q_filter
+                else list(saved_projects_cache)
+            )
+            items = [f"{C_GREEN}+ Name & Save New Project{C_RESET}"]
+            items.extend(p["name"] for p in visible_projects)
+            project_actions = []
+            if active_project:
+                project_actions.append(("unbind", f"{C_YELLOW}× Unbind Current Folder{C_RESET}"))
+            if saved_projects_cache:
+                project_actions.append(("set_dir", "⌖ Set Project Folder"))
+                project_actions.append(("rename", "~ Rename Project"))
+                project_actions.append(("delete", "- Delete Project"))
+            if profiles:
+                project_actions.append(("import", f"{C_CYAN}⇄ Import History from Profile{C_RESET}"))
+            project_actions.append(("back", f"{C_GRAY}← Back{C_RESET}"))
+            items.extend(lbl for _, lbl in project_actions)
+            options = items
+        elif mode in ("project_set_dir", "project_rename", "project_delete", "project_import_proj"):
+            visible_projects = list(saved_projects_cache)
+            options = [p["name"] for p in visible_projects] + [f"{C_GRAY}← Back{C_RESET}"]
 
     try:
         while True:
+            if mode == "choose_mode":
+                chosen_mode = ask_mode(reader, plain=plain, initial_mode=launch_mode)
+                if chosen_mode == "EXIT":
+                    return "EXIT", launch_mode
+                launch_mode = chosen_mode
+                try:
+                    container.config_mgr.set_launch_mode(launch_mode)
+                except Exception:
+                    pass
+                if launch_mode == "project":
+                    active_project = container.project_store.resolve_project_for_path(cwd)
+                    pending_launch_profile = None
+                    _enter_project_picker(return_to="choose_mode")
+                else:
+                    mode = "main"
+                    filter_text = ""
+                    visible_profiles = list(profiles)
+                    current_idx = _preferred_profile_idx()
+                reader.drain()
+                continue
+
             build_options()
             if current_idx >= len(options):
                 current_idx = max(0, len(options) - 1)
@@ -882,11 +1114,14 @@ def interactive_menu(
                 spin_char = _SPINNER[spin_frame[0] % len(_SPINNER)]
                 draw_header(plain=plain)
                 if mode == "main":
-                    mode_label = (
-                        "\033[38;2;112;230;39mIsolated (Incognito)\033[0m"
-                        if launch_mode == "isolated"
-                        else f"{C_YELLOW}Unified{C_RESET}"
-                    )
+                    if launch_mode == "isolated":
+                        mode_label = "\033[38;2;112;230;39mIsolated (Incognito)\033[0m"
+                    elif launch_mode == "unified":
+                        mode_label = f"{C_YELLOW}Unified{C_RESET}"
+                    elif active_project:
+                        mode_label = f"{C_CYAN}Project ({active_project}){C_RESET}"
+                    else:
+                        mode_label = f"{C_YELLOW}Project (unnamed — Enter/P to name){C_RESET}"
                     if active_counts:
                         parts = [
                             f"{ap}×{cnt}" if cnt > 1 else ap
@@ -895,8 +1130,13 @@ def interactive_menu(
                         active_banner = f"  {C_GRAY}· active:{C_RESET} {C_GREEN}{', '.join(parts)}{C_RESET}"
                     else:
                         active_banner = ""
+                    filter_banner = (
+                        f"  {C_GRAY}· filter:{C_RESET} {C_CYAN}{filter_text}{C_RESET}"
+                        if filter_text
+                        else ""
+                    )
                     print(
-                        f" {C_WHITE}Select a profile to launch:{C_RESET}  {C_GRAY}mode:{C_RESET} {mode_label}{active_banner}\n"
+                        f" {C_WHITE}Select a profile to launch:{C_RESET}  {C_GRAY}mode:{C_RESET} {mode_label}{active_banner}{filter_banner}\n"
                     )
                 elif mode == "delete":
                     print(f" {C_RED}Select a profile to delete:{C_RESET}\n")
@@ -908,17 +1148,42 @@ def interactive_menu(
                         print(f" {C_GRAY}  (No profiles exist yet.){C_RESET}\n")
                 elif mode == "create":
                     print(f" {C_GREEN}Create New Profile:{C_RESET}\n")
+                elif mode == "project_pick":
+                    f_tag = f"  {C_GRAY}· filter:{C_RESET} {C_CYAN}{filter_text}{C_RESET}" if filter_text else ""
+                    print(
+                        f" {C_CYAN}Select or Name Project:{C_RESET}  {C_GRAY}{cwd}{C_RESET}{f_tag}\n"
+                    )
+                elif mode == "project_set_dir":
+                    print(f" {C_CYAN}Select a project to set its folder:{C_RESET}\n")
+                elif mode == "project_rename":
+                    print(f" {C_YELLOW}Select a project to rename:{C_RESET}\n")
+                elif mode == "project_delete":
+                    print(f" {C_RED}Select a project to delete:{C_RESET}\n")
+                elif mode == "project_import_prof":
+                    print(f" {C_CYAN}Import history from which profile?{C_RESET}\n")
+                elif mode == "project_import_proj":
+                    print(f" {C_CYAN}Import '{import_source_profile}' into which project?{C_RESET}\n")
 
                 if vis_start > 0:
                     print(f"   {C_GRAY}▲ {vis_start} more above{C_RESET}")
 
+                proj_last_prof = (
+                    container.project_store.get_last_profile(active_project)
+                    if (mode == "main" and launch_mode == "project" and active_project)
+                    else None
+                )
                 for i in range(vis_start, vis_end):
                     opt = options[i]
                     tbuf.mark_option_row(i)
                     suffix = ""
-                    is_prof = i < len(profiles) and mode in ("main", "delete", "rename")
+                    is_prof = i < len(visible_profiles) and mode in ("main", "delete", "rename", "project_import_prof")
                     if is_prof:
                         email = email_cache.get(opt)
+                        last_tag = (
+                            f" {C_CYAN}★ last{C_RESET}"
+                            if (proj_last_prof and opt == proj_last_prof)
+                            else ""
+                        )
                         if email:
                             is_dupe = any(p != opt and email_cache.get(p) == email for p in profiles)
                             dupe_tag = f" {C_YELLOW}(dupe){C_RESET}" if is_dupe else ""
@@ -952,18 +1217,29 @@ def interactive_menu(
                                 )
                             if mode == "main" and opt in active_counts:
                                 mset = active_modes.get(opt, set())
-                                m_lbl = (
-                                    "unified"
-                                    if ("unified" in mset or "unified_shared" in mset)
-                                    else "active"
-                                )
+                                if "project" in mset:
+                                    m_lbl = "project"
+                                elif "unified" in mset or "unified_shared" in mset:
+                                    m_lbl = "unified"
+                                else:
+                                    m_lbl = "active"
                                 c_lbl = f"×{active_counts[opt]}" if active_counts[opt] > 1 else ""
                                 active_tag = f" {C_GREEN}● {m_lbl}{c_lbl}{C_RESET}"
                             else:
                                 active_tag = ""
-                            suffix = f"  {C_CYAN}[{email}]{C_RESET}{email_pad}{dupe_tag}{active_tag}{q_part}"
+                            suffix = f"  {C_CYAN}[{email}]{C_RESET}{email_pad}{dupe_tag}{last_tag}{active_tag}{q_part}"
                         else:
-                            suffix = f"  {C_YELLOW}[no account — login on launch]{C_RESET}"
+                            suffix = f"  {C_YELLOW}[no account — login on launch]{C_RESET}{last_tag}"
+                    elif mode == "project_pick" and 1 <= i <= len(visible_projects):
+                        p_entry = visible_projects[i - 1]
+                        ws = container.project_store.get_workspace_dir(p_entry["name"])
+                        p_tag = f"  {C_CYAN}★ active{C_RESET}" if p_entry["name"] == active_project else ""
+                        p_loc = (
+                            f"  {C_GRAY}{ws}{C_RESET}"
+                            if ws
+                            else f"  {C_YELLOW}(no folder set){C_RESET}"
+                        )
+                        suffix = f"{p_tag}{p_loc}"
 
                     p_disp = f"{opt:<{max_name_len}}" if is_prof else opt
                     if i == current_idx:
@@ -978,9 +1254,15 @@ def interactive_menu(
                     print(f"   {C_GRAY}▼ {len(options) - vis_end} more below{C_RESET}")
 
                 reset_hint = ""
-                if mode == "main" and current_idx < len(profiles):
-                    sel_p = profiles[current_idx]
-                    if launch_mode == "unified" and any(
+                if mode == "main" and current_idx < len(visible_profiles):
+                    sel_p = visible_profiles[current_idx]
+                    if launch_mode == "project" and active_project:
+                        ws_dir = container.project_store.get_workspace_dir(active_project)
+                        ws_hint = f" · folder: {ws_dir}" if ws_dir else ""
+                        reset_hint = (
+                            f"\n {C_CYAN}◈{C_RESET} {C_GRAY}Project '{active_project}': shares conversations & brain across profiles{ws_hint}.{C_RESET}"
+                        )
+                    elif launch_mode == "unified" and any(
                         ap != sel_p and ("unified" in mset or "login" in mset)
                         for ap, mset in active_modes.items()
                     ):
@@ -1002,9 +1284,18 @@ def interactive_menu(
                                 f"{C_WHITE}{r_str}{C_RESET}"
                             )
 
-                print(
-                    f"\n {C_GRAY}↑/↓ move · Enter launch · Tab mode · Ctrl+R refresh{C_RESET}{reset_hint}"
-                )
+                if mode == "main":
+                    print(
+                        f"\n {C_GRAY}↑/↓ or 1-9 launch · / filter · Tab mode · P project · Ctrl+R refresh{C_RESET}{reset_hint}"
+                    )
+                elif mode == "project_pick":
+                    print(
+                        f"\n {C_GRAY}↑/↓ or 1-9 select · / filter · Enter confirm · Esc back{C_RESET}"
+                    )
+                else:
+                    print(
+                        f"\n {C_GRAY}↑/↓ or scroll to move · Enter or click to select · Esc to go back{C_RESET}"
+                    )
 
             while True:
                 key = reader.get_key()
@@ -1022,11 +1313,34 @@ def interactive_menu(
             elif key == "end":
                 current_idx = len(options) - 1
             elif key == "tab" and mode == "main":
-                launch_mode = "unified" if launch_mode == "isolated" else "isolated"
+                cur_m_idx = (
+                    VALID_LAUNCH_MODES.index(launch_mode)
+                    if launch_mode in VALID_LAUNCH_MODES
+                    else 0
+                )
+                launch_mode = VALID_LAUNCH_MODES[(cur_m_idx + 1) % len(VALID_LAUNCH_MODES)]
+                if launch_mode == "project" and not active_project:
+                    active_project = container.project_store.resolve_project_for_path(cwd)
                 try:
                     container.config_mgr.set_launch_mode(launch_mode)
                 except Exception:
                     pass
+            elif key == "project_key" and mode == "main":
+                pending_launch_profile = None
+                _enter_project_picker(return_to="main")
+                reader.drain()
+            elif key == "filter_key" and mode in ("main", "project_pick"):
+                filter_text = _prompt_filter()
+                current_idx = 0
+                reader.drain()
+            elif isinstance(key, tuple) and key[0] == "digit":
+                d = int(key[1])
+                if mode == "main" and 1 <= d <= len(visible_profiles):
+                    current_idx = d - 1
+                    key = "enter"
+                elif mode == "project_pick" and 1 <= d <= len(visible_projects):
+                    current_idx = d
+                    key = "enter"
             elif key == "refresh" and mode == "main":
                 _start_fetch(force_refresh=True)
             elif isinstance(key, tuple) and key[0] == "click":
@@ -1040,16 +1354,42 @@ def interactive_menu(
                 reader.drain()
                 return "EXIT", launch_mode
             elif key == "escape":
-                if mode != "main":
+                if filter_text:
+                    filter_text = ""
+                    current_idx = 0
+                    reader.drain()
+                elif mode == "project_pick":
+                    pending_launch_profile = None
+                    mode = project_pick_return_to
+                    current_idx = 0
+                    reader.drain()
+                elif mode in ("project_set_dir", "project_rename", "project_delete", "project_import_prof"):
+                    mode = "project_pick"
+                    current_idx = 0
+                    reader.drain()
+                elif mode == "project_import_proj":
+                    mode = "project_import_prof"
+                    current_idx = 0
+                    reader.drain()
+                elif mode != "main":
+                    pending_launch_profile = None
                     mode = "main"
                     current_idx = 0
+                    reader.drain()
+                elif start_with_mode_picker:
+                    mode = "choose_mode"
                     reader.drain()
 
             if key == "enter":
                 if mode == "main":
-                    n = len(profiles)
+                    n = len(visible_profiles)
                     if current_idx < n:
-                        chosen_prof = profiles[current_idx]
+                        chosen_prof = visible_profiles[current_idx]
+                        if launch_mode == "project" and not active_project:
+                            pending_launch_profile = chosen_prof
+                            _enter_project_picker(return_to="main")
+                            reader.drain()
+                            continue
                         reader.drain()
                         return chosen_prof, launch_mode
                     if current_idx == n:
@@ -1057,10 +1397,12 @@ def interactive_menu(
                         current_idx = 0
                         reader.drain()
                     elif current_idx == n + 1:
+                        filter_text = ""
                         mode = "rename"
                         current_idx = 0
                         reader.drain()
                     elif current_idx == n + 2:
+                        filter_text = ""
                         mode = "delete"
                         current_idx = 0
                         reader.drain()
@@ -1068,18 +1410,227 @@ def interactive_menu(
                         show_community(reader, plain=plain)
                         reader.drain()
                     elif current_idx == n + 4:
-                        chosen_mode = ask_mode(reader, plain=plain)
-                        if chosen_mode == "EXIT":
-                            return "EXIT", launch_mode
-                        launch_mode = chosen_mode
+                        mode = "choose_mode"
+                        reader.drain()
+                    elif current_idx == n + 5:
+                        pending_launch_profile = None
+                        _enter_project_picker(return_to="main")
+                        reader.drain()
+                    elif current_idx == n + 6:
+                        reader.drain()
+                        return "EXIT", launch_mode
+
+                elif mode == "project_pick":
+                    num_vis = len(visible_projects)
+                    if current_idx == 0:
+                        chosen_proj = _prompt_and_save_project()
+                        if chosen_proj:
+                            launch_mode = "project"
+                            try:
+                                container.config_mgr.set_launch_mode(launch_mode)
+                            except Exception:
+                                pass
+                            if pending_launch_profile:
+                                prof_to_go = pending_launch_profile
+                                pending_launch_profile = None
+                                reader.drain()
+                                return prof_to_go, launch_mode
+                            mode = "main"
+                            filter_text = ""
+                            visible_profiles = list(profiles)
+                            current_idx = _preferred_profile_idx()
+                        else:
+                            saved_projects_cache = container.project_store.list_projects(include_disk=False)
+                        reader.drain()
+                    elif 1 <= current_idx <= num_vis:
+                        chosen_proj = visible_projects[current_idx - 1]["name"]
+                        ws_dir = container.project_store.get_workspace_dir(chosen_proj)
+                        if _is_at_system_home():
+                            if ws_dir is None:
+                                folder = _prompt_project_folder(chosen_proj)
+                                if folder is None:
+                                    saved_projects_cache = container.project_store.list_projects(
+                                        include_disk=False
+                                    )
+                                    reader.drain()
+                                    continue
+                                container.project_store.set_workspace_dir(chosen_proj, folder)
+                            else:
+                                container.project_store.save_project(chosen_proj)
+                        else:
+                            container.project_store.save_project(chosen_proj, bind_path=cwd)
+                        container.config_mgr.set_active_project(chosen_proj)
+                        active_project = chosen_proj
+                        launch_mode = "project"
                         try:
                             container.config_mgr.set_launch_mode(launch_mode)
                         except Exception:
                             pass
+                        if pending_launch_profile:
+                            prof_to_go = pending_launch_profile
+                            pending_launch_profile = None
+                            reader.drain()
+                            return prof_to_go, launch_mode
+                        mode = "main"
+                        filter_text = ""
+                        visible_profiles = list(profiles)
+                        current_idx = _preferred_profile_idx()
                         reader.drain()
-                    elif current_idx == n + 5:
+                    else:
+                        act_idx = current_idx - (num_vis + 1)
+                        act_key = (
+                            project_actions[act_idx][0]
+                            if 0 <= act_idx < len(project_actions)
+                            else "back"
+                        )
+                        if act_key == "unbind":
+                            container.project_store.unbind_path(cwd)
+                            active_project = None
+                            container.config_mgr.set_active_project(None)
+                            saved_projects_cache = container.project_store.list_projects(include_disk=False)
+                            current_idx = 0
+                        elif act_key == "set_dir":
+                            filter_text = ""
+                            mode = "project_set_dir"
+                            current_idx = 0
+                        elif act_key == "rename":
+                            filter_text = ""
+                            mode = "project_rename"
+                            current_idx = 0
+                        elif act_key == "delete":
+                            filter_text = ""
+                            mode = "project_delete"
+                            current_idx = 0
+                        elif act_key == "import":
+                            filter_text = ""
+                            mode = "project_import_prof"
+                            current_idx = 0
+                        else:
+                            pending_launch_profile = None
+                            filter_text = ""
+                            mode = project_pick_return_to
+                            current_idx = 0
                         reader.drain()
-                        return "EXIT", launch_mode
+
+                elif mode == "project_set_dir":
+                    if current_idx < len(visible_projects):
+                        p_target = visible_projects[current_idx]["name"]
+                        folder = _prompt_project_folder(p_target)
+                        if folder is not None:
+                            container.project_store.set_workspace_dir(p_target, folder)
+                    _enter_project_picker()
+                    reader.drain()
+
+                elif mode == "project_rename":
+                    if current_idx < len(visible_projects):
+                        p_old = visible_projects[current_idx]["name"]
+                        sys.stdout.write("\033[?1049l\033[?25h")
+                        sys.stdout.flush()
+                        try:
+                            clear_screen()
+                            draw_header(plain=plain)
+                            raw = reader.prompt_input(
+                                strip_ansi(f" {C_YELLOW}Rename project '{p_old}' to:{C_RESET} ")
+                                if plain
+                                else f" {C_YELLOW}Rename project '{p_old}' to:{C_RESET} "
+                            ).strip()
+                        except (EOFError, KeyboardInterrupt):
+                            raw = ""
+                        sys.stdout.write("\033[?1049h\033[?25l")
+                        sys.stdout.flush()
+                        if raw:
+                            new_p = sanitize_project_name(raw)
+                            if not new_p:
+                                print(f"\n {C_RED}Invalid project name '{raw}'.{C_RESET}")
+                                time.sleep(1.2)
+                            elif container.project_store.exists(new_p):
+                                print(f"\n {C_YELLOW}Project '{new_p}' already exists.{C_RESET}")
+                                time.sleep(1.2)
+                            else:
+                                try:
+                                    container.project_store.rename_project(p_old, new_p)
+                                    if active_project == p_old:
+                                        active_project = new_p
+                                        container.config_mgr.set_active_project(new_p)
+                                except Exception:
+                                    pass
+                    _enter_project_picker()
+                    reader.drain()
+
+                elif mode == "project_delete":
+                    if current_idx < len(visible_projects):
+                        p_del = visible_projects[current_idx]["name"]
+                        sys.stdout.write("\033[?1049l\033[?25h")
+                        sys.stdout.flush()
+                        try:
+                            clear_screen()
+                            draw_header(plain=plain)
+                            ans = (
+                                reader.prompt_input(
+                                    strip_ansi(f" {C_RED}Permanently delete project '{p_del}'? (y/N):{C_RESET} ")
+                                    if plain
+                                    else f" {C_RED}Permanently delete project '{p_del}'? (y/N):{C_RESET} "
+                                )
+                                .strip()
+                                .lower()
+                            )
+                        except (EOFError, KeyboardInterrupt):
+                            ans = ""
+                        sys.stdout.write("\033[?1049h\033[?25l")
+                        sys.stdout.flush()
+                        if ans == "y":
+                            try:
+                                container.project_store.delete_project(p_del)
+                                if active_project == p_del:
+                                    active_project = None
+                                    container.config_mgr.set_active_project(None)
+                            except Exception:
+                                pass
+                    _enter_project_picker()
+                    reader.drain()
+
+                elif mode == "project_import_prof":
+                    if current_idx < len(visible_profiles):
+                        import_source_profile = visible_profiles[current_idx]
+                        if active_project:
+                            try:
+                                container.session_mgr.import_profile_to_project(
+                                    import_source_profile, active_project
+                                )
+                            except Exception:
+                                pass
+                            _enter_project_picker()
+                        else:
+                            saved_projects_cache = container.project_store.list_projects(include_disk=False)
+                            if saved_projects_cache:
+                                mode = "project_import_proj"
+                                current_idx = 0
+                            else:
+                                target_p = _prompt_and_save_project()
+                                if target_p:
+                                    try:
+                                        container.session_mgr.import_profile_to_project(
+                                            import_source_profile, target_p
+                                        )
+                                    except Exception:
+                                        pass
+                                _enter_project_picker()
+                    else:
+                        _enter_project_picker()
+                    reader.drain()
+
+                elif mode == "project_import_proj":
+                    if current_idx < len(visible_projects) and import_source_profile:
+                        target_p = visible_projects[current_idx]["name"]
+                        try:
+                            container.session_mgr.import_profile_to_project(
+                                import_source_profile, target_p
+                            )
+                        except Exception:
+                            pass
+                    import_source_profile = None
+                    _enter_project_picker()
+                    reader.drain()
 
                 elif mode == "create":
                     if current_idx == 0:
@@ -1111,6 +1662,10 @@ def interactive_menu(
                         if container.store.exists(choice):
                             print(f"\n {C_YELLOW}Profile '{choice}' already exists.{C_RESET}")
                             time.sleep(1.2)
+                            continue
+                        if launch_mode == "project" and not active_project:
+                            pending_launch_profile = choice
+                            _enter_project_picker(return_to="main")
                             continue
                         return choice, launch_mode
                     mode = "main"
@@ -1195,7 +1750,7 @@ def interactive_menu(
 
 
 def run_interactive_tui(
-    container: AppContainer, plain: bool = False
+    container: AppContainer, plain: bool = False, quick: bool = False
 ) -> tuple[str | None, str | None]:
     """Run 1-step interactive TUI and return `(selected_profile, launch_mode)` or `(None, None)`."""
     configure_console_encoding()
@@ -1210,13 +1765,20 @@ def run_interactive_tui(
     reader = InputReader()
     selected_profile: str | None = None
     mode: str = container.config_mgr.get_launch_mode()
+    start_screen = str(container.config_mgr.get("start_screen") or "mode")
+    start_picker = (not quick) and (start_screen == "mode")
     exiting = False
 
     try:
         with RawTerminalSession():
             profiles = container.store.list_names()
             selected_profile, mode = interactive_menu(
-                container, reader, profiles, launch_mode=mode, plain=plain
+                container,
+                reader,
+                profiles,
+                launch_mode=mode,
+                plain=plain,
+                start_with_mode_picker=start_picker,
             )
             if selected_profile == "EXIT" or not selected_profile:
                 exiting = True

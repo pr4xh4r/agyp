@@ -24,52 +24,74 @@ class ValidationError(ValueError):
     """Raised when a profile name or path fails safety validation."""
 
 
-def validate_profile_name(name: str) -> str:
-    """Validate and normalize a profile name.
+def _validate_managed_name(name: str, label: str) -> str:
+    """Validate and normalize a managed profile or project name.
 
     Rejects empty strings, names > 64 chars, path traversal/separators,
     leading/trailing periods, characters outside [A-Za-z0-9 _-], and
     Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
     """
     if not isinstance(name, str):
-        raise ValidationError("Profile name must be a string.")
+        raise ValidationError(f"{label} name must be a string.")
 
     cleaned = name.strip()
     if not cleaned:
-        raise ValidationError("Profile name cannot be empty.")
+        raise ValidationError(f"{label} name cannot be empty.")
 
     if len(cleaned) > 64:
-        raise ValidationError("Profile name cannot exceed 64 characters.")
+        raise ValidationError(f"{label} name cannot exceed 64 characters.")
 
     if "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned.startswith("."):
-        raise ValidationError(f"Invalid profile name '{name}': path characters are not allowed.")
+        raise ValidationError(
+            f"Invalid {label.lower()} name '{name}': path characters are not allowed."
+        )
 
     if cleaned.startswith("-"):
         raise ValidationError(
-            f"Invalid profile name '{name}': profile names cannot start with '-'."
+            f"Invalid {label.lower()} name '{name}': {label.lower()} names cannot start with '-'."
         )
 
     if cleaned.endswith(".") or name.endswith("."):
-        raise ValidationError(f"Invalid profile name '{name}': trailing periods are not allowed.")
+        raise ValidationError(
+            f"Invalid {label.lower()} name '{name}': trailing periods are not allowed."
+        )
 
     if not _PROFILE_NAME_RE.match(cleaned):
         raise ValidationError(
-            f"Invalid profile name '{name}': use only letters, numbers, spaces, '-' and '_'."
+            f"Invalid {label.lower()} name '{name}': use only letters, numbers, spaces, '-' and '_'."
         )
 
     stem = cleaned.split(".")[0].upper()
     if stem in _WINDOWS_RESERVED_NAMES:
         raise ValidationError(
-            f"Invalid profile name '{name}': '{stem}' is a reserved Windows device name."
+            f"Invalid {label.lower()} name '{name}': '{stem}' is a reserved Windows device name."
         )
 
     return cleaned
+
+
+def validate_profile_name(name: str) -> str:
+    """Validate and normalize a profile name."""
+    return _validate_managed_name(name, "Profile")
+
+
+def validate_project_name(name: str) -> str:
+    """Validate and normalize a project name."""
+    return _validate_managed_name(name, "Project")
 
 
 def sanitize_name(name: str) -> str | None:
     """Return validated profile name, or None if invalid (backward-compatible helper)."""
     try:
         return validate_profile_name(name)
+    except ValidationError:
+        return None
+
+
+def sanitize_project_name(name: str) -> str | None:
+    """Return validated project name, or None if invalid."""
+    try:
+        return validate_project_name(name)
     except ValidationError:
         return None
 

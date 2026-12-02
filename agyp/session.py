@@ -23,12 +23,13 @@ from agyp.paths import AppPaths
 from agyp.permissions import (
     create_dir_link_or_junction,
     is_link_or_junction,
+    safe_rename,
     safe_rmtree,
     unlink_link_or_junction,
 )
 from agyp.platform_adapter import PlatformAdapter, launch_process
 from agyp.recovery import RecoveryManager
-from agyp.store import ConfigManager, ProfileManager, ProfileStore
+from agyp.store import ConfigManager, ProfileManager, ProfileStore, ProjectStore
 from agyp.tokens import (
     TOKEN_RELPATHS,
     CredentialOperationError,
@@ -38,6 +39,7 @@ from agyp.tokens import (
     extract_email_claim,
     safe_merge_token,
 )
+from agyp.validation import validate_project_name
 
 _log = get_logger("session")
 
@@ -46,6 +48,16 @@ StepCallback = Callable[[str, str, str], None]
 
 class AgyNotFoundError(FileNotFoundError):
     """Raised when the Antigravity CLI (`agy`) binary cannot be found."""
+
+
+class ProjectRequiredError(RuntimeError):
+    """Raised when launching in `project` mode without a saved or specified project."""
+
+    def __init__(self, cwd: Path) -> None:
+        self.cwd = cwd
+        super().__init__(
+            f"No saved project found for '{cwd}'. Pass --project <name> or name and save one first."
+        )
 
 
 @dataclass
@@ -73,6 +85,7 @@ class SessionManager:
         cred_store: CredentialStore,
         token_mgr: TokenManager,
         recovery_mgr: RecoveryManager,
+        project_store: ProjectStore | None = None,
     ) -> None:
         self.paths = paths
         self.platform = platform
@@ -82,6 +95,7 @@ class SessionManager:
         self.cred_store = cred_store
         self.token_mgr = token_mgr
         self.recovery_mgr = recovery_mgr
+        self.project_store = project_store or ProjectStore(paths)
         self.lease_registry = SessionLeaseRegistry(self.paths.session_locks_dir)
 
     def resolve_agy(self) -> Path:
@@ -261,9 +275,12 @@ class SessionManager:
         return rels
 
     def setup_shared_gemini_links(
-        self, profile_dir: Path, target_home: Path | None = None
+        self,
+        profile_dir: Path,
+        target_home: Path | None = None,
+        merge_existing: bool = True,
     ) -> list[Path]:
-        """Link non-auth `.gemini` storage dirs from `unified_home` into `profile_dir`.
+        """Link non-auth `.gemini` storage dirs from `target_home` (or `unified_home`) into `profile_dir`.
 
         Returns any relative directory paths that could not be linked and fell back to tree sync.
         """
@@ -290,7 +307,8 @@ class SessionManager:
                 unlink_link_or_junction(dst)
             elif dst.exists():
                 if dst.is_dir():
-                    self._safe_sync_tree(dst, src, overwrite_existing=False)
+                    if merge_existing:
+                        self._safe_sync_tree(dst, src, overwrite_existing=False)
                     try:
                         safe_rmtree(dst)
                     except OSError as exc:
@@ -314,6 +332,122 @@ class SessionManager:
             only_if_newer=True,
         )
         return fallback_rels
+
+    def _stash_isolated_state(self, profile_dir: Path) -> None:
+        """Move real (non-link) isolated `.gemini` dirs/state aside before entering project mode."""
+        snap_dir = profile_dir / ".isolated_snapshot"
+        for rel in self._shared_dir_relpaths(profile_dir, profile_dir):
+            src = profile_dir / rel
+            if not src.exists() or is_link_or_junction(src):
+                continue
+            dst = snap_dir / rel
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    safe_rename(src, dst)
+                except OSError:
+                    self._safe_sync_tree(src, dst, overwrite_existing=True)
+                    safe_rmtree(src)
+            else:
+                self._safe_sync_tree(src, dst, overwrite_existing=True)
+                safe_rmtree(src)
+
+        src_cli = profile_dir / ".gemini" / "antigravity-cli"
+        dst_cli = snap_dir / ".gemini" / "antigravity-cli"
+        for fname in self._SHARED_CLI_STATE_FILES:
+            src_f = src_cli / fname
+            if not src_f.is_file() or is_link_or_junction(src_f):
+                continue
+            dst_f = dst_cli / fname
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            if not dst_f.exists():
+                try:
+                    safe_rename(src_f, dst_f)
+                except OSError:
+                    shutil.copy2(src_f, dst_f)
+                    src_f.unlink(missing_ok=True)
+            else:
+                self._sync_cli_state_files(
+                    src_cli, dst_cli, overwrite_existing=True, only_if_newer=True
+                )
+                try:
+                    src_f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _restore_isolated_state(self, profile_dir: Path) -> None:
+        """Restore stashed isolated `.gemini` state when returning to isolated mode."""
+        snap_dir = profile_dir / ".isolated_snapshot"
+        if not snap_dir.is_dir():
+            return
+        for rel in self._shared_dir_relpaths(snap_dir, snap_dir):
+            src = snap_dir / rel
+            if not src.exists() or is_link_or_junction(src):
+                continue
+            dst = profile_dir / rel
+            if not dst.exists() and not is_link_or_junction(dst):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    safe_rename(src, dst)
+                except OSError:
+                    self._safe_sync_tree(src, dst, overwrite_existing=False)
+                    safe_rmtree(src)
+            elif dst.is_dir() and not is_link_or_junction(dst):
+                self._safe_sync_tree(src, dst, overwrite_existing=False)
+                safe_rmtree(src)
+
+        src_cli = snap_dir / ".gemini" / "antigravity-cli"
+        dst_cli = profile_dir / ".gemini" / "antigravity-cli"
+        for fname in self._SHARED_CLI_STATE_FILES:
+            src_f = src_cli / fname
+            if not src_f.is_file():
+                continue
+            dst_f = dst_cli / fname
+            if not dst_f.exists() and not is_link_or_junction(dst_f):
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    safe_rename(src_f, dst_f)
+                except OSError:
+                    shutil.copy2(src_f, dst_f)
+                    src_f.unlink(missing_ok=True)
+            else:
+                try:
+                    src_f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        try:
+            safe_rmtree(snap_dir)
+        except OSError:
+            pass
+
+    def import_profile_to_project(self, profile_name: str, project_name: str) -> int:
+        """Import non-auth `.gemini` history/config from `profile_name` into `project_name`."""
+        summary = self.profile_mgr.get_profile(profile_name)
+        safe_proj = validate_project_name(project_name)
+        self.project_store.save_project(safe_proj)
+        proj_dir = self.project_store.project_dir(safe_proj)
+        pdir = summary.profile_dir
+        snap_dir = pdir / ".isolated_snapshot"
+        imported = 0
+
+        for rel in self._shared_dir_relpaths(pdir, snap_dir):
+            # Prefer isolated snapshot if profile currently points via link to another store
+            src = snap_dir / rel if (snap_dir / rel).is_dir() else pdir / rel
+            if not src.is_dir() or is_link_or_junction(src):
+                continue
+            dst = proj_dir / rel
+            self._safe_sync_tree(src, dst, overwrite_existing=False)
+            imported += 1
+
+        for cli_root in (snap_dir / ".gemini" / "antigravity-cli", pdir / ".gemini" / "antigravity-cli"):
+            if cli_root.is_dir() and not is_link_or_junction(cli_root):
+                self._sync_cli_state_files(
+                    cli_root,
+                    proj_dir / ".gemini" / "antigravity-cli",
+                    overwrite_existing=False,
+                )
+        return imported
 
     def unlink_shared_gemini_links(self, profile_dir: Path) -> None:
         """Unlink any shared `.gemini` links/junctions inside `profile_dir` for clean isolation."""
@@ -397,6 +531,7 @@ class SessionManager:
         mode: str | None = None,
         cwd: Path | None = None,
         allow_create: bool = True,
+        project_name: str | None = None,
     ) -> tuple[int, list[str]]:
         """Launch `agy` under `profile_name`, returning `(exit_code, duplicate_profiles)`.
 
@@ -407,6 +542,9 @@ class SessionManager:
           - When another profile holds the global keyring, additional profiles launched in `unified`
             share `~/.gemini` storage via links while keeping per-profile file tokens (`unified_shared`),
             never overwriting each other's auth or downgrading to blank isolated storage.
+        - `project` mode shares a named project's `.gemini` history (`~/agyp-profiles/.projects/<project>`)
+          via links while keeping per-profile file tokens (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), so
+          switching accounts mid-project preserves all conversations and state.
         """
         self.recovery_mgr.recover_if_interrupted()
 
@@ -427,6 +565,20 @@ class SessionManager:
         profile_dir.mkdir(parents=True, exist_ok=True)
         self.token_mgr.migrate_old_tokens(profile_dir)
 
+        resolved_project: str | None = None
+        if launch_mode == "project":
+            if project_name is not None:
+                resolved_project = validate_project_name(project_name)
+                existing_for_cwd = self.project_store.resolve_project_for_path(work_dir)
+                bind_cwd = work_dir if existing_for_cwd is None else None
+                self.project_store.save_project(resolved_project, bind_path=bind_cwd)
+            else:
+                resolved_project = self.project_store.resolve_project_for_path(work_dir)
+                if not resolved_project:
+                    raise ProjectRequiredError(work_dir)
+                if not self.project_store.exists(resolved_project):
+                    self.project_store.save_project(resolved_project, bind_path=work_dir)
+
         session_start_ts = time.time()
         stop_event = threading.Event()
         watcher: threading.Thread | None = None
@@ -442,7 +594,7 @@ class SessionManager:
         env: dict[str, str] = {}
         fallback_sync_rels: list[Path] = []
         use_file_auth = launch_mode != "unified"
-        file_lease_mode = "isolated"
+        file_lease_mode = "project" if launch_mode == "project" else "isolated"
 
         if launch_mode == "unified":
             tx_lock = GlobalAuthLock(
@@ -586,12 +738,34 @@ class SessionManager:
                         holder=existing_file_sessions[0],
                     )
 
+                for active_s in existing_file_sessions:
+                    s_mode = active_s.get("mode") or "isolated"
+                    s_proj = active_s.get("project")
+                    if s_mode != file_lease_mode or (
+                        file_lease_mode == "project" and s_proj != resolved_project
+                    ):
+                        desc = f"project '{s_proj}'" if s_mode == "project" and s_proj else f"'{s_mode}' mode"
+                        raise LockAcquisitionError(
+                            f"Profile '{summary.name}' is currently active in {desc} "
+                            f"(PID {active_s.get('pid', '?')}). Switch to another profile (e.g. `agyp next`) "
+                            "or close that session first.",
+                            holder=active_s,
+                        )
+
                 if file_lease_mode == "unified_shared":
                     fallback_sync_rels = self.setup_shared_gemini_links(profile_dir)
+                elif file_lease_mode == "project" and resolved_project:
+                    self._stash_isolated_state(profile_dir)
+                    proj_home = self.project_store.project_dir(resolved_project)
+                    fallback_sync_rels = self.setup_shared_gemini_links(
+                        profile_dir, target_home=proj_home, merge_existing=False
+                    )
                 elif not any(
-                    s.get("mode") == "unified_shared" for s in existing_file_sessions
+                    s.get("mode") in ("unified_shared", "project")
+                    for s in existing_file_sessions
                 ):
                     self.unlink_shared_gemini_links(profile_dir)
+                    self._restore_isolated_state(profile_dir)
 
                 if not existing_file_sessions:
                     if profile_tok:
@@ -604,7 +778,9 @@ class SessionManager:
                         self.token_mgr.seed_local_token_file(profile_dir, profile_tok)
                     self.token_mgr.preseed_agy_slots(profile_dir)
 
-                lease = self.lease_registry.acquire_lease(summary.name, file_lease_mode)
+                lease = self.lease_registry.acquire_lease(
+                    summary.name, file_lease_mode, project=resolved_project
+                )
                 env = self.platform.build_isolated_env(os.environ, profile_dir)
                 env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
                 if fresh:
@@ -712,6 +888,25 @@ class SessionManager:
                                 overwrite_existing=True,
                                 only_if_newer=True,
                             )
+                        elif file_lease_mode == "project" and resolved_project:
+                            proj_home = self.project_store.project_dir(resolved_project)
+                            if not remaining_file_sessions:
+                                for rel in fallback_sync_rels:
+                                    self._safe_sync_tree(
+                                        profile_dir / rel, proj_home / rel, overwrite_existing=False
+                                    )
+                                self._sync_cli_state_files(
+                                    profile_dir / ".gemini" / "antigravity-cli",
+                                    proj_home / ".gemini" / "antigravity-cli",
+                                    overwrite_existing=True,
+                                    only_if_newer=True,
+                                )
+                            try:
+                                self.project_store.save_project(
+                                    resolved_project, last_profile=summary.name
+                                )
+                            except Exception as exc:
+                                _log.debug("Failed to update project metadata '%s': %s", resolved_project, exc)
 
                         cur_email = self.profile_mgr.get_profile_email(summary.name)
                         if not cur_email and self.token_mgr.has_local_token_files(profile_dir):

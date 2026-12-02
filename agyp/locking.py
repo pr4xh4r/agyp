@@ -162,9 +162,10 @@ class SessionLease:
     pid: int
     child_pid: int | None = None
     acquired_at: float = 0.0
+    project: str | None = None
 
     def payload(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "pid": self.pid,
             "child_pid": self.child_pid,
             "profile": self.profile,
@@ -172,6 +173,9 @@ class SessionLease:
             "phase": "session",
             "acquired_at": self.acquired_at,
         }
+        if self.project:
+            data["project"] = self.project
+        return data
 
 
 class SessionLeaseRegistry:
@@ -180,7 +184,9 @@ class SessionLeaseRegistry:
     def __init__(self, sessions_dir: Path) -> None:
         self.sessions_dir = sessions_dir
 
-    def acquire_lease(self, profile_name: str, mode: str) -> SessionLease:
+    def acquire_lease(
+        self, profile_name: str, mode: str, project: str | None = None
+    ) -> SessionLease:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         restrict_dir_permissions(self.sessions_dir)
         pid = os.getpid()
@@ -194,6 +200,7 @@ class SessionLeaseRegistry:
             mode=mode,
             pid=pid,
             acquired_at=time.time(),
+            project=project,
         )
         lock._write_holder(lease.payload())
         return lease

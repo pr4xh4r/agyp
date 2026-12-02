@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agyp.locking import GlobalAuthLock
 from agyp.paths import AppPaths
 from agyp.permissions import (
     atomic_write_json,
@@ -21,7 +22,9 @@ from agyp.permissions import (
     safe_rmtree,
 )
 from agyp.tokens import CredentialStore, TokenManager, extract_email
-from agyp.validation import validate_profile_name
+from agyp.validation import sanitize_project_name, validate_profile_name, validate_project_name
+
+VALID_LAUNCH_MODES = ("isolated", "unified", "project")
 
 _EMAIL_RE = re.compile(
     r'(?:email[=:\s"\']+|authenticated successfully as\s+)([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})',
@@ -31,9 +34,12 @@ _EMAIL_RE = re.compile(
 DEFAULT_CONFIG: dict[str, Any] = {
     "agy_path": None,
     "default_mode": "isolated",
+    "start_screen": "mode",
     "quota_cache_ttl": 120,
     "auto_sync_interval": 3.0,
 }
+
+VALID_START_SCREENS = ("mode", "profiles")
 
 ALLOWED_CONFIG_KEYS = frozenset(DEFAULT_CONFIG.keys())
 
@@ -102,8 +108,10 @@ class ConfigManager:
             value = max(10, int(value))
         elif key == "auto_sync_interval":
             value = max(1.0, float(value))
-        elif key == "default_mode" and value not in ("isolated", "unified"):
-            raise ValueError("default_mode must be 'isolated' or 'unified'.")
+        elif key == "default_mode" and value not in VALID_LAUNCH_MODES:
+            raise ValueError("default_mode must be 'isolated', 'unified', or 'project'.")
+        elif key == "start_screen" and value not in VALID_START_SCREENS:
+            raise ValueError("start_screen must be 'mode' or 'profiles'.")
         elif key == "agy_path" and value == "":
             value = None
         cfg[key] = value
@@ -137,16 +145,29 @@ class ConfigManager:
 
     def get_launch_mode(self) -> str:
         val = self.load_state().get("launch_mode")
-        if val in ("isolated", "unified"):
+        if val in VALID_LAUNCH_MODES:
             return str(val)
         cfg_mode = self.get("default_mode")
-        return str(cfg_mode) if cfg_mode in ("isolated", "unified") else "isolated"
+        return str(cfg_mode) if cfg_mode in VALID_LAUNCH_MODES else "isolated"
 
     def set_launch_mode(self, mode: str) -> None:
-        if mode not in ("isolated", "unified"):
-            raise ValueError("launch_mode must be 'isolated' or 'unified'.")
+        if mode not in VALID_LAUNCH_MODES:
+            raise ValueError("launch_mode must be 'isolated', 'unified', or 'project'.")
         state = self.load_state()
         state["launch_mode"] = mode
+        self.paths.ensure_base_dirs()
+        atomic_write_json(self.paths.state_file, state, restrict=True)
+
+    def get_active_project(self) -> str | None:
+        val = self.load_state().get("active_project")
+        return val if isinstance(val, str) and val else None
+
+    def set_active_project(self, project_name: str | None) -> None:
+        state = self.load_state()
+        if project_name:
+            state["active_project"] = validate_project_name(project_name)
+        else:
+            state.pop("active_project", None)
         self.paths.ensure_base_dirs()
         atomic_write_json(self.paths.state_file, state, restrict=True)
 
@@ -236,21 +257,458 @@ class ProfileStore:
                 pass
 
     def get_disk_usage_bytes(self, name: str) -> int:
-        pdir = self.paths.profile_dir(name)
-        if not pdir.is_dir():
-            return 0
-        total = 0
-        for root_str, dirs, files in os.walk(pdir, followlinks=False):
-            root_path = Path(root_str)
-            dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
-            for fname in files:
-                item = root_path / fname
+        return _dir_disk_usage_bytes(self.paths.profile_dir(name))
+
+
+def _dir_disk_usage_bytes(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    total = 0
+    for root_str, dirs, files in os.walk(directory, followlinks=False):
+        root_path = Path(root_str)
+        dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
+        for fname in files:
+            item = root_path / fname
+            try:
+                if not is_link_or_junction(item) and item.is_file():
+                    total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _normalize_fs_path(path: Path) -> str:
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return str(path.expanduser())
+
+
+def detect_workspace_root(cwd: Path, stop_at: Path | None = None) -> Path:
+    """Walk upward from `cwd` for a `.git` marker, stopping before `stop_at`."""
+    try:
+        resolved = cwd.expanduser().resolve()
+    except OSError:
+        resolved = cwd.expanduser()
+    stop_resolved: Path | None = None
+    if stop_at is not None:
+        try:
+            stop_resolved = stop_at.expanduser().resolve()
+        except OSError:
+            stop_resolved = stop_at.expanduser()
+
+    cur = resolved
+    while True:
+        if stop_resolved is not None and cur == stop_resolved:
+            break
+        if (cur / ".git").exists():
+            return cur
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return resolved
+
+
+def suggest_project_name(cwd: Path, stop_at: Path | None = None) -> str:
+    """Suggest a valid default project name from `cwd` or its git root."""
+    root = detect_workspace_root(cwd, stop_at=stop_at)
+    raw = root.name or cwd.name or "project"
+    cleaned = sanitize_project_name(raw)
+    if cleaned:
+        return cleaned
+    ascii_norm = re.sub(r"[^A-Za-z0-9 _-]+", "-", raw).strip(" .-")
+    cleaned = sanitize_project_name(ascii_norm)
+    return cleaned or "project"
+
+
+class ProjectError(ProfileError):
+    """Base error for project storage operations."""
+
+
+class ProjectNotFoundError(ProjectError):
+    """Raised when a saved project does not exist."""
+
+
+class ProjectExistsError(ProjectError):
+    """Raised when renaming or creating a project that already exists."""
+
+
+class ProjectStore:
+    """Fast, lock-guarded storage for project-scoped `.gemini` history and path bindings."""
+
+    def __init__(self, paths: AppPaths) -> None:
+        self.paths = paths
+        self._mem_lock = threading.Lock()
+        self._cached_sig: tuple[int, int] | None = None
+        self._cached_index: dict[str, Any] = {"projects": {}, "path_bindings": {}}
+
+    @staticmethod
+    def _empty_index() -> dict[str, Any]:
+        return {"projects": {}, "path_bindings": {}}
+
+    def _read_index_unlocked(self) -> dict[str, Any]:
+        idx_file = self.paths.projects_index_file
+        if not idx_file.is_file():
+            self._cached_sig = None
+            self._cached_index = self._empty_index()
+            return {"projects": {}, "path_bindings": {}}
+        try:
+            st = idx_file.stat()
+            sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+            if self._cached_sig == sig:
+                return {
+                    "projects": {k: dict(v) for k, v in self._cached_index["projects"].items()},
+                    "path_bindings": dict(self._cached_index["path_bindings"]),
+                }
+            raw = json.loads(idx_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+            projects = raw.get("projects")
+            bindings = raw.get("path_bindings")
+            normalized = {
+                "projects": dict(projects) if isinstance(projects, dict) else {},
+                "path_bindings": dict(bindings) if isinstance(bindings, dict) else {},
+            }
+            self._cached_sig = sig
+            self._cached_index = normalized
+            return {
+                "projects": {k: dict(v) for k, v in normalized["projects"].items()},
+                "path_bindings": dict(normalized["path_bindings"]),
+            }
+        except Exception:
+            return self._empty_index()
+
+    def _load_index(self) -> dict[str, Any]:
+        with self._mem_lock:
+            return self._read_index_unlocked()
+
+    def _write_index_unlocked(self, index: dict[str, Any]) -> None:
+        self.paths.projects_dir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_permissions(self.paths.projects_dir)
+        atomic_write_json(self.paths.projects_index_file, index, restrict=True)
+        try:
+            st = self.paths.projects_index_file.stat()
+            self._cached_sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+            self._cached_index = {
+                "projects": {k: dict(v) for k, v in index["projects"].items()},
+                "path_bindings": dict(index["path_bindings"]),
+            }
+        except OSError:
+            self._cached_sig = None
+
+    def _mutate_index(self, mutator: Any) -> Any:
+        lock = GlobalAuthLock(self.paths.locks_dir / "projects.lock", phase="transition")
+        lock.acquire(timeout=2.0)
+        try:
+            with self._mem_lock:
+                self._cached_sig = None  # Force fresh disk read under lock
+                index = self._read_index_unlocked()
+                result = mutator(index)
+                self._write_index_unlocked(index)
+                return result
+        finally:
+            lock.release()
+
+    def exists(self, name: str) -> bool:
+        try:
+            return self.paths.project_dir(name).is_dir()
+        except ValueError:
+            return False
+
+    def project_dir(self, name: str) -> Path:
+        return self.paths.project_dir(name)
+
+    def read_repo_config(self, cwd: Path) -> dict[str, Any] | None:
+        """Read optional repo-local `.agyp.json` from `cwd` or its workspace root."""
+        root = detect_workspace_root(cwd, stop_at=self.paths.system_home)
+        seen: set[str] = set()
+        for base in (cwd, root):
+            key = _normalize_fs_path(base)
+            if key in seen:
+                continue
+            seen.add(key)
+            cfg_path = base / ".agyp.json"
+            if not cfg_path.is_file() or is_link_or_junction(cfg_path):
+                continue
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                out: dict[str, Any] = {}
+                proj = raw.get("project")
+                if isinstance(proj, str):
+                    safe_proj = sanitize_project_name(proj)
+                    if safe_proj:
+                        out["project"] = safe_proj
+                mode_val = raw.get("mode")
+                if mode_val in VALID_LAUNCH_MODES:
+                    out["mode"] = str(mode_val)
+                if out:
+                    return out
+            except Exception:
+                continue
+        return None
+
+    def resolve_project_for_path(self, cwd: Path) -> str | None:
+        """Resolve saved project name for `cwd` (bindings, ancestor, or repo `.agyp.json`)."""
+        index = self._load_index()
+        bindings: dict[str, str] = index.get("path_bindings", {})
+
+        norm_cwd = _normalize_fs_path(cwd)
+        root_path = detect_workspace_root(cwd, stop_at=self.paths.system_home)
+        norm_root = _normalize_fs_path(root_path)
+
+        if bindings:
+            for candidate in (norm_cwd, norm_root):
+                proj = bindings.get(candidate)
+                if proj and self.exists(proj):
+                    return proj
+
+            cwd_path = Path(norm_cwd)
+            sys_home_norm = _normalize_fs_path(self.paths.system_home)
+            best_match: tuple[int, str] | None = None
+            for bound_str, proj in bindings.items():
+                if not proj or not self.exists(proj):
+                    continue
+                if bound_str == sys_home_norm:
+                    continue
+                bound_path = Path(bound_str)
                 try:
-                    if not is_link_or_junction(item) and item.is_file():
-                        total += item.stat().st_size
-                except OSError:
-                    pass
-        return total
+                    cwd_path.relative_to(bound_path)
+                except ValueError:
+                    continue
+                depth = len(bound_path.parts)
+                if best_match is None or depth > best_match[0]:
+                    best_match = (depth, proj)
+            if best_match:
+                return best_match[1]
+
+        repo_cfg = self.read_repo_config(cwd)
+        if repo_cfg and repo_cfg.get("project"):
+            return str(repo_cfg["project"])
+        return None
+
+    def get_workspace_dir(self, name: str) -> Path | None:
+        """Return the saved non-home workspace directory for `name` if it exists."""
+        try:
+            safe = validate_project_name(name)
+        except ValueError:
+            return None
+        index = self._load_index()
+        entry = index.get("projects", {}).get(safe)
+        if not isinstance(entry, dict):
+            return None
+        sys_home_norm = _normalize_fs_path(self.paths.system_home)
+        for p_str in entry.get("paths") or []:
+            if not isinstance(p_str, str) or not p_str:
+                continue
+            p = Path(p_str)
+            if _normalize_fs_path(p) == sys_home_norm:
+                continue
+            if p.is_dir():
+                return p
+        return None
+
+    def set_workspace_dir(self, name: str, folder: Path) -> dict[str, Any]:
+        """Set `folder` as the primary workspace directory for `name` (removing any stray `~` binding)."""
+        safe = validate_project_name(name)
+        resolved = folder.expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        norm_folder = _normalize_fs_path(resolved)
+        sys_home_norm = _normalize_fs_path(self.paths.system_home)
+        pdir = self.paths.project_dir(safe)
+        self.paths.ensure_base_dirs()
+        pdir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_permissions(pdir)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _apply(index: dict[str, Any]) -> dict[str, Any]:
+            projects = index["projects"]
+            bindings = index["path_bindings"]
+            entry = dict(projects.get(safe) or {})
+            entry.setdefault("name", safe)
+            entry.setdefault("created_at", now)
+            entry["last_used"] = now
+            if bindings.get(sys_home_norm) == safe:
+                bindings.pop(sys_home_norm, None)
+            old_paths = [
+                p for p in (entry.get("paths") or []) if p != sys_home_norm and p != norm_folder
+            ]
+            old_proj = bindings.get(norm_folder)
+            if old_proj and old_proj != safe and old_proj in projects:
+                projects[old_proj]["paths"] = [
+                    p for p in (projects[old_proj].get("paths") or []) if p != norm_folder
+                ]
+            bindings[norm_folder] = safe
+            entry["paths"] = [norm_folder, *old_paths]
+            projects[safe] = entry
+            return dict(entry)
+
+        return self._mutate_index(_apply)
+
+    def get_last_profile(self, name: str) -> str | None:
+        try:
+            safe = validate_project_name(name)
+        except ValueError:
+            return None
+        index = self._load_index()
+        entry = index.get("projects", {}).get(safe)
+        if isinstance(entry, dict):
+            lp = entry.get("last_profile")
+            return str(lp) if isinstance(lp, str) and lp else None
+        return None
+
+    def find_stale_bindings(self) -> list[tuple[str, str]]:
+        """Return `(bound_path, project_name)` entries whose folder no longer exists."""
+        index = self._load_index()
+        stale: list[tuple[str, str]] = []
+        for bound_str, proj in sorted(index.get("path_bindings", {}).items()):
+            if not Path(bound_str).exists() or not self.exists(proj):
+                stale.append((bound_str, proj))
+        return stale
+
+    def save_project(
+        self,
+        name: str,
+        bind_path: Path | None = None,
+        last_profile: str | None = None,
+        use_workspace_root: bool = True,
+    ) -> dict[str, Any]:
+        """Create or update a named project and optionally bind `bind_path` to it."""
+        safe = validate_project_name(name)
+        pdir = self.paths.project_dir(safe)
+        self.paths.ensure_base_dirs()
+        pdir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_permissions(pdir)
+
+        norm_bind: str | None = None
+        if bind_path is not None:
+            target_path = (
+                detect_workspace_root(bind_path, stop_at=self.paths.system_home)
+                if use_workspace_root
+                else bind_path
+            )
+            norm_bind = _normalize_fs_path(target_path)
+
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _apply(index: dict[str, Any]) -> dict[str, Any]:
+            projects = index["projects"]
+            bindings = index["path_bindings"]
+            entry = dict(projects.get(safe) or {})
+            entry.setdefault("name", safe)
+            entry.setdefault("created_at", now)
+            entry["last_used"] = now
+            paths_list = list(entry.get("paths") or [])
+            if norm_bind:
+                old_proj = bindings.get(norm_bind)
+                if old_proj and old_proj != safe and old_proj in projects:
+                    old_paths = [p for p in projects[old_proj].get("paths", []) if p != norm_bind]
+                    projects[old_proj]["paths"] = old_paths
+                bindings[norm_bind] = safe
+                if norm_bind not in paths_list:
+                    paths_list.append(norm_bind)
+            entry["paths"] = paths_list
+            if last_profile:
+                entry["last_profile"] = last_profile
+            projects[safe] = entry
+            return dict(entry)
+
+        return self._mutate_index(_apply)
+
+    def unbind_path(self, path: Path, use_workspace_root: bool = True) -> str | None:
+        """Remove directory binding for `path` without deleting project history."""
+        target = (
+            detect_workspace_root(path, stop_at=self.paths.system_home)
+            if use_workspace_root
+            else path
+        )
+        norm = _normalize_fs_path(target)
+
+        def _apply(index: dict[str, Any]) -> str | None:
+            bindings = index["path_bindings"]
+            removed_proj = bindings.pop(norm, None)
+            if removed_proj and removed_proj in index["projects"]:
+                proj = index["projects"][removed_proj]
+                proj["paths"] = [p for p in proj.get("paths", []) if p != norm]
+            return removed_proj
+
+        return self._mutate_index(_apply)
+
+    def get_project(self, name: str) -> dict[str, Any]:
+        safe = validate_project_name(name)
+        if not self.exists(safe):
+            raise ProjectNotFoundError(f"Project '{safe}' does not exist.")
+        index = self._load_index()
+        entry = dict(index["projects"].get(safe) or {"name": safe, "paths": []})
+        entry["name"] = safe
+        entry["project_dir"] = str(self.paths.project_dir(safe))
+        return entry
+
+    def list_projects(self, include_disk: bool = False) -> list[dict[str, Any]]:
+        index = self._load_index()
+        projects = index.get("projects", {})
+        names: set[str] = set()
+        if self.paths.projects_dir.is_dir():
+            for d in self.paths.projects_dir.iterdir():
+                if d.is_dir() and not d.name.startswith("."):
+                    names.add(d.name)
+        for name in projects:
+            if self.exists(name):
+                names.add(name)
+
+        result: list[dict[str, Any]] = []
+        for name in sorted(names):
+            entry = dict(projects.get(name) or {"name": name, "paths": []})
+            entry["name"] = name
+            entry["project_dir"] = str(self.paths.project_dir(name))
+            if include_disk:
+                entry["disk_bytes"] = _dir_disk_usage_bytes(self.paths.project_dir(name))
+            result.append(entry)
+        return result
+
+    def rename_project(self, old_name: str, new_name: str) -> dict[str, Any]:
+        old_safe = validate_project_name(old_name)
+        new_safe = validate_project_name(new_name)
+        if not self.exists(old_safe):
+            raise ProjectNotFoundError(f"Project '{old_safe}' does not exist.")
+        if self.exists(new_safe):
+            raise ProjectExistsError(f"Project '{new_safe}' already exists.")
+
+        src = self.paths.project_dir(old_safe)
+        dst = self.paths.project_dir(new_safe)
+        safe_rename(src, dst)
+
+        def _apply(index: dict[str, Any]) -> dict[str, Any]:
+            projects = index["projects"]
+            bindings = index["path_bindings"]
+            entry = dict(projects.pop(old_safe, {}) or {})
+            entry["name"] = new_safe
+            projects[new_safe] = entry
+            for b_path, b_proj in list(bindings.items()):
+                if b_proj == old_safe:
+                    bindings[b_path] = new_safe
+            return dict(entry)
+
+        return self._mutate_index(_apply)
+
+    def delete_project(self, name: str) -> None:
+        safe = validate_project_name(name)
+        if not self.exists(safe):
+            raise ProjectNotFoundError(f"Project '{safe}' does not exist.")
+        safe_rmtree(self.paths.project_dir(safe))
+
+        def _apply(index: dict[str, Any]) -> None:
+            index["projects"].pop(safe, None)
+            bindings = index["path_bindings"]
+            for b_path in [k for k, v in bindings.items() if v == safe]:
+                bindings.pop(b_path, None)
+
+        self._mutate_index(_apply)
+
+    def get_disk_usage_bytes(self, name: str) -> int:
+        return _dir_disk_usage_bytes(self.paths.project_dir(name))
 
 
 class ProfileManager:

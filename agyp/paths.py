@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from agyp.validation import ensure_within_directory, validate_profile_name
+from agyp.validation import ensure_within_directory, validate_profile_name, validate_project_name
 
 
 def get_env_home() -> Path:
@@ -114,9 +114,21 @@ class AppPaths:
     def oauth_cache_file(self) -> Path:
         return self.profiles_dir / ".oauth_cache.json"
 
+    @property
+    def projects_dir(self) -> Path:
+        return self.profiles_dir / ".projects"
+
+    @property
+    def projects_index_file(self) -> Path:
+        return self.projects_dir / "projects.json"
+
     def profile_dir(self, name: str) -> Path:
         safe = validate_profile_name(name)
         return ensure_within_directory(self.profiles_dir, self.profiles_dir / safe)
+
+    def project_dir(self, name: str) -> Path:
+        safe = validate_project_name(name)
+        return ensure_within_directory(self.projects_dir, self.projects_dir / safe)
 
     def profile_meta_file(self, name: str) -> Path:
         safe = validate_profile_name(name)
@@ -131,6 +143,7 @@ class AppPaths:
             self.tx_dir,
             self.logs_dir,
             self.backups_dir,
+            self.projects_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 

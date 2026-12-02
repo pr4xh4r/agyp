@@ -12,11 +12,14 @@ from agyp.commands import (
     cmd_backup,
     cmd_config,
     cmd_doctor,
+    cmd_handoff,
     cmd_info,
     cmd_launch,
     cmd_list,
     cmd_login,
     cmd_logs,
+    cmd_next,
+    cmd_project,
     cmd_quota,
     cmd_restore,
     cmd_status,
@@ -24,7 +27,7 @@ from agyp.commands import (
     print_help,
 )
 from agyp.container import AppContainer, build_container
-from agyp.store import ProfileError
+from agyp.store import VALID_LAUNCH_MODES, ProfileError
 from agyp.tui import configure_console_encoding, run_interactive_tui
 from agyp.validation import ValidationError
 from agyp.version import VERSION
@@ -48,6 +51,9 @@ _SUBCOMMANDS = frozenset(
         "switch",
         "next",
         "auto",
+        "handoff",
+        "project",
+        "projects",
         "doctor",
         "backup",
         "restore",
@@ -58,10 +64,11 @@ _SUBCOMMANDS = frozenset(
 )
 
 
-def _extract_leading_globals(argv: list[str]) -> tuple[bool, bool, bool, list[str]]:
+def _extract_leading_globals(argv: list[str]) -> tuple[bool, bool, bool, bool, list[str]]:
     plain = False
     no_color = False
     as_json = False
+    quick = False
     rest: list[str] = []
     i = 0
     while i < len(argv):
@@ -75,12 +82,15 @@ def _extract_leading_globals(argv: list[str]) -> tuple[bool, bool, bool, list[st
         elif a == "--json":
             as_json = True
             i += 1
+        elif a in ("--quick", "-q"):
+            quick = True
+            i += 1
         else:
             rest = argv[i:]
             break
     if os.environ.get("NO_COLOR") is not None:
         no_color = True
-    return plain, no_color, as_json, rest
+    return plain, no_color, as_json, quick, rest
 
 
 def _pop_subcommand_globals(
@@ -125,7 +135,7 @@ def _parse_flag_value(args: list[str], long_flag: str, short_flag: str | None = 
 def run_cli(argv: list[str] | None = None, container: AppContainer | None = None) -> int:
     configure_console_encoding()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    plain, no_color, as_json, args = _extract_leading_globals(raw_argv)
+    plain, no_color, as_json, quick, args = _extract_leading_globals(raw_argv)
     if plain:
         no_color = True
 
@@ -141,10 +151,13 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
     ctx.recovery_mgr.recover_if_interrupted()
 
     if not args:
-        selected, mode = run_interactive_tui(ctx, plain=plain or no_color)
+        selected, mode = run_interactive_tui(ctx, plain=plain or no_color, quick=quick)
         if not selected or not mode:
             return 0
-        return cmd_launch(ctx, selected, agy_args=[], mode=mode, no_color=no_color)
+        tui_project = ctx.config_mgr.get_active_project() if mode == "project" else None
+        return cmd_launch(
+            ctx, selected, agy_args=[], mode=mode, project_name=tui_project, no_color=no_color
+        )
 
     cmd = args[0]
     rest = args[1:]
@@ -163,12 +176,73 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
                 file=sys.stderr,
             )
             return 1
-        # Direct profile launch: agyp <profile> [--] [agy-args...]
-        direct_args = rest[1:] if rest and rest[0] == "--" else rest
-        return cmd_launch(ctx, cmd, agy_args=direct_args, mode=None, no_color=no_color or plain)
+        # Direct profile launch: agyp <profile> [--mode m] [--project p] [--] [agy-args...]
+        direct_mode: str | None = None
+        direct_project: str | None = None
+        direct_auto_switch = False
+        direct_args: list[str] = []
+        eff_no_color = bool(no_color or plain)
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                direct_args.extend(rest[i + 1 :])
+                break
+            if a == "--mode":
+                if i + 1 >= len(rest):
+                    print(_c(f"Error: missing value for {a}.", C_RED, eff_no_color), file=sys.stderr)
+                    return 1
+                direct_mode = rest[i + 1]
+                i += 2
+                continue
+            if a.startswith("--mode="):
+                direct_mode = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a in ("--project", "-P"):
+                if i + 1 >= len(rest):
+                    print(_c(f"Error: missing value for {a}.", C_RED, eff_no_color), file=sys.stderr)
+                    return 1
+                direct_project = rest[i + 1]
+                i += 2
+                continue
+            if a.startswith("--project="):
+                direct_project = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "--auto-switch":
+                direct_auto_switch = True
+                i += 1
+                continue
+            direct_args = rest[i:]
+            break
+
+        if direct_mode and direct_mode not in VALID_LAUNCH_MODES:
+            print(
+                _c("Error: --mode must be 'isolated', 'unified', or 'project'.", C_RED, eff_no_color),
+                file=sys.stderr,
+            )
+            return 1
+        if direct_project and direct_mode and direct_mode != "project":
+            print(
+                _c("Error: --project can only be used with --mode project.", C_RED, eff_no_color),
+                file=sys.stderr,
+            )
+            return 1
+        return cmd_launch(
+            ctx,
+            cmd,
+            agy_args=direct_args,
+            mode=direct_mode,
+            project_name=direct_project,
+            auto_switch=direct_auto_switch,
+            no_color=eff_no_color,
+        )
 
     if cmd == "switch":
         mode: str | None = None
+        project_name: str | None = None
+        auto_switch = False
         agy_args: list[str] = []
         profile: str | None = None
         eff_no_color = bool(no_color or plain)
@@ -189,12 +263,30 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
                 mode = a.split("=", 1)[1]
                 i += 1
                 continue
+            if a in ("--project", "-P"):
+                if i + 1 >= len(rest):
+                    print(_c(f"Error: missing value for {a}.", C_RED, eff_no_color), file=sys.stderr)
+                    return 1
+                project_name = rest[i + 1]
+                i += 2
+                continue
+            if a.startswith("--project="):
+                project_name = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "--auto-switch":
+                auto_switch = True
+                i += 1
+                continue
             if a in ("--plain", "--no-color"):
                 eff_no_color = True
                 i += 1
                 continue
             if a in ("--help", "-h"):
-                print("Usage: agyp switch [<profile>] [--mode isolated|unified] [-- <agy-args>]")
+                print(
+                    "Usage: agyp switch [<profile>] [--mode isolated|unified|project] "
+                    "[--project <name>] [--auto-switch] [-- <agy-args>]"
+                )
                 return 0
             if profile is None and not a.startswith("-"):
                 profile = a
@@ -204,21 +296,37 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
             break
 
         if not profile:
-            selected, sel_mode = run_interactive_tui(ctx, plain=eff_no_color)
+            selected, sel_mode = run_interactive_tui(ctx, plain=eff_no_color, quick=quick)
             if not selected:
                 return 0
             profile = selected
             mode = mode or sel_mode
-        if mode and mode not in ("isolated", "unified"):
-            print(_c("Error: --mode must be 'isolated' or 'unified'.", C_RED, eff_no_color))
+            if mode == "project" and project_name is None:
+                project_name = ctx.config_mgr.get_active_project()
+        if mode and mode not in VALID_LAUNCH_MODES:
+            print(_c("Error: --mode must be 'isolated', 'unified', or 'project'.", C_RED, eff_no_color))
             return 1
-        return cmd_launch(ctx, profile, agy_args=agy_args, mode=mode, no_color=eff_no_color)
+        if project_name and mode and mode != "project":
+            print(_c("Error: --project can only be used with --mode project.", C_RED, eff_no_color))
+            return 1
+        return cmd_launch(
+            ctx,
+            profile,
+            agy_args=agy_args,
+            mode=mode,
+            project_name=project_name,
+            auto_switch=auto_switch,
+            no_color=eff_no_color,
+        )
 
-    if cmd in ("next", "auto"):
+    if cmd in ("next", "auto", "handoff"):
+        is_handoff = cmd == "handoff"
         family: str | None = None
         next_mode: str | None = None
-        refresh = False
+        next_project: str | None = None
+        refresh = is_handoff
         dry_run = False
+        auto_switch = is_handoff
         next_json = bool(as_json)
         eff_no_color = bool(no_color or plain)
         agy_args = []
@@ -253,12 +361,27 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
                 next_mode = a.split("=", 1)[1]
                 i += 1
                 continue
+            if a in ("--project", "-P"):
+                if i + 1 >= len(rest):
+                    print(_c(f"Error: missing value for {a}.", C_RED, eff_no_color), file=sys.stderr)
+                    return 1
+                next_project = rest[i + 1]
+                i += 2
+                continue
+            if a.startswith("--project="):
+                next_project = a.split("=", 1)[1]
+                i += 1
+                continue
             if a in ("--refresh", "-r", "--refresh-usage"):
                 refresh = True
                 i += 1
                 continue
             if a in ("--dry-run", "-n"):
                 dry_run = True
+                i += 1
+                continue
+            if a == "--auto-switch":
+                auto_switch = True
                 i += 1
                 continue
             if a == "--json":
@@ -271,31 +394,58 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
                 continue
             if a in ("--help", "-h"):
                 print(
-                    "Usage: agyp next [--claude|--gemini] [--mode isolated|unified] "
-                    "[--refresh] [--dry-run] [--json] [-- <agy-args>]"
+                    f"Usage: agyp {cmd} [--claude|--gemini] [--mode isolated|unified|project] "
+                    "[--project <name>] [--refresh] [--dry-run] [--auto-switch] [--json] [-- <agy-args>]"
                 )
                 return 0
             agy_args = rest[i:]
             break
 
-        if next_mode and next_mode not in ("isolated", "unified"):
-            print(_c("Error: --mode must be 'isolated' or 'unified'.", C_RED, eff_no_color), file=sys.stderr)
+        if next_mode and next_mode not in VALID_LAUNCH_MODES:
+            print(
+                _c("Error: --mode must be 'isolated', 'unified', or 'project'.", C_RED, eff_no_color),
+                file=sys.stderr,
+            )
+            return 1
+        if next_project and next_mode and next_mode != "project":
+            print(
+                _c("Error: --project can only be used with --mode project.", C_RED, eff_no_color),
+                file=sys.stderr,
+            )
             return 1
 
-        from agyp.commands import cmd_next
-
+        if is_handoff:
+            return cmd_handoff(
+                ctx,
+                family=family,
+                mode=next_mode,
+                project_name=next_project,
+                refresh=refresh,
+                dry_run=dry_run,
+                as_json=next_json,
+                agy_args=agy_args,
+                no_color=eff_no_color,
+            )
         return cmd_next(
             ctx,
             family=family,
             mode=next_mode,
+            project_name=next_project,
             refresh=refresh,
             dry_run=dry_run,
             as_json=next_json,
             agy_args=agy_args,
             no_color=eff_no_color,
+            auto_switch=auto_switch,
         )
 
     plain, no_color, as_json, rest = _pop_subcommand_globals(rest, plain, no_color, as_json)
+
+    if cmd == "project":
+        return cmd_project(ctx, rest, as_json=as_json, no_color=no_color)
+
+    if cmd == "projects":
+        return cmd_project(ctx, ["list", *rest], as_json=as_json, no_color=no_color)
 
     if "--help" in rest or "-h" in rest:
         print_help(no_color=no_color)

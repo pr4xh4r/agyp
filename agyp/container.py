@@ -11,7 +11,7 @@ from agyp.platform_adapter import PlatformAdapter, get_platform_adapter
 from agyp.quota import QuotaManager
 from agyp.recovery import RecoveryManager
 from agyp.session import SessionManager
-from agyp.store import ConfigManager, ProfileManager, ProfileStore
+from agyp.store import ConfigManager, ProfileManager, ProfileStore, ProjectStore
 from agyp.tokens import CredentialStore, KeyringBackend, TokenManager
 
 
@@ -29,6 +29,7 @@ class AppContainer:
     recovery_mgr: RecoveryManager
     session_mgr: SessionManager
     quota_mgr: QuotaManager
+    project_store: ProjectStore
 
 
 def build_container(
@@ -42,6 +43,7 @@ def build_container(
     cred_store = CredentialStore(paths=paths, backend=keyring_backend)
     config_mgr = ConfigManager(paths=paths)
     store = ProfileStore(paths=paths)
+    project_store = ProjectStore(paths=paths)
     token_mgr = TokenManager(cred_store=cred_store, paths=paths)
     profile_mgr = ProfileManager(
         paths=paths,
@@ -66,6 +68,7 @@ def build_container(
         cred_store=cred_store,
         token_mgr=token_mgr,
         recovery_mgr=recovery_mgr,
+        project_store=project_store,
     )
     quota_mgr = QuotaManager(
         store=store,
@@ -84,4 +87,5 @@ def build_container(
         recovery_mgr=recovery_mgr,
         session_mgr=session_mgr,
         quota_mgr=quota_mgr,
+        project_store=project_store,
     )

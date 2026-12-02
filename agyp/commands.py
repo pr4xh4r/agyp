@@ -32,10 +32,22 @@ from agyp.quota import (
     select_best_profile,
 )
 from agyp.recovery import RecoveryError
-from agyp.session import AgyNotFoundError
-from agyp.store import ALLOWED_CONFIG_KEYS, ProfileError
+from agyp.session import AgyNotFoundError, ProjectRequiredError
+from agyp.store import (
+    ALLOWED_CONFIG_KEYS,
+    VALID_LAUNCH_MODES,
+    ProfileError,
+    ProjectError,
+    detect_workspace_root,
+    suggest_project_name,
+)
 from agyp.tui import draw_header
-from agyp.validation import ValidationError, ensure_within_directory, validate_profile_name
+from agyp.validation import (
+    ValidationError,
+    ensure_within_directory,
+    validate_profile_name,
+    validate_project_name,
+)
 from agyp.version import VERSION
 
 _EXCLUDED_TOKEN_FILENAMES = frozenset(
@@ -66,9 +78,12 @@ def print_help(no_color: bool = False) -> None:
     print(_c("Usage:\n", C_WHITE, no_color))
     lines = [
         ("agyp", "Launch interactive profile manager"),
+        ("agyp --quick", "Open profiles list directly (skip mode screen)"),
         ("agyp <profile> [args...]", "Launch profile directly (uses active mode)"),
         ("agyp next [--claude|--gemini] [--dry-run]", "Auto-switch to highest-quota profile"),
+        ("agyp handoff [--claude|--gemini] [--project p]", "Hand off active work to best other profile"),
         ("agyp switch <profile> [--mode m] [-- args]", "Switch profile with explicit mode/cwd"),
+        ("agyp project [list|save|use|import|backup|...]", "Manage per-project shared history (e.g. filo)"),
         ("agyp list [--refresh|--cached]", "List profiles with 4-column live quotas"),
         ("agyp quota [--models] [--refresh]", "Detailed 4-col / per-model quota table (aliases: limits, usage)"),
         ("agyp info <profile> [--models]", "Detailed profile info, quotas & diagnostics"),
@@ -412,6 +427,46 @@ def cmd_doctor(
         }
     )
 
+    projects = container.project_store.list_projects(include_disk=False)
+    stale_bindings = container.project_store.find_stale_bindings()
+    if container.paths.projects_dir.exists():
+        p_ok, p_msg = check_dir_permissions(container.paths.projects_dir)
+        proj_detail = f"{len(projects)} project(s) ({p_msg})"
+        proj_status = "OK" if p_ok else "WARN"
+    else:
+        proj_detail = "No saved projects yet"
+        proj_status = "INFO"
+    checks.append({"check": "Projects Storage", "status": proj_status, "detail": proj_detail})
+
+    if stale_bindings:
+        checks.append(
+            {
+                "check": "Project Bindings",
+                "status": "WARN",
+                "detail": f"{len(stale_bindings)} stale binding(s) (e.g. '{stale_bindings[0][0]}' -> '{stale_bindings[0][1]}'). Run `agyp project unbind`.",
+            }
+        )
+    elif projects:
+        checks.append(
+            {
+                "check": "Project Bindings",
+                "status": "OK",
+                "detail": "All bound project paths exist",
+            }
+        )
+
+    snap_profs = [
+        p.name for p in profiles if (p.profile_dir / ".isolated_snapshot").is_dir()
+    ]
+    if snap_profs:
+        checks.append(
+            {
+                "check": "Isolated Snapshots",
+                "status": "INFO",
+                "detail": f"Preserved isolated state on: {', '.join(snap_profs)}",
+            }
+        )
+
     active_sessions = container.session_mgr.lease_registry.list_active_sessions()
     tx = container.recovery_mgr.read_active_transaction()
     if active_sessions:
@@ -472,6 +527,8 @@ def cmd_doctor(
 
 def cmd_status(container: AppContainer, as_json: bool = False, no_color: bool = False) -> int:
     selected = container.config_mgr.get_selected_profile()
+    launch_mode = container.config_mgr.get_launch_mode()
+    cwd_project = container.project_store.resolve_project_for_path(Path.cwd())
     active_sessions = container.session_mgr.lease_registry.list_active_sessions()
     tx = container.recovery_mgr.read_active_transaction()
     parent_pid = int(tx.get("parent_pid") or tx.get("pid") or 0) if tx else 0
@@ -494,6 +551,8 @@ def cmd_status(container: AppContainer, as_json: bool = False, no_color: bool = 
             json.dumps(
                 {
                     "selected_profile": selected,
+                    "launch_mode": launch_mode,
+                    "cwd_project": cwd_project,
                     "active_session": tx if alive else None,
                     "active_sessions": active_sessions,
                     "credential_backend": container.cred_store.backend_name(),
@@ -504,14 +563,20 @@ def cmd_status(container: AppContainer, as_json: bool = False, no_color: bool = 
         return 0
 
     print(f"  Selected profile:  {selected or '—'}")
+    print(f"  Launch mode:       {launch_mode}")
+    print(f"  Project (cwd):     {cwd_project or '—'}")
     if active_sessions:
         grouped: dict[str, list[dict]] = {}
         for s in active_sessions:
             grouped.setdefault(str(s.get("profile", "?")), []).append(s)
-        summary_parts = [
-            f"{p} ({lst[0].get('mode', '?')}, {len(lst)} term, PID {', '.join(str(x.get('pid', '?')) for x in lst)})"
-            for p, lst in grouped.items()
-        ]
+        summary_parts = []
+        for p, lst in grouped.items():
+            m = lst[0].get("mode", "?")
+            proj = lst[0].get("project")
+            m_desc = f"project:{proj}" if m == "project" and proj else str(m)
+            summary_parts.append(
+                f"{p} ({m_desc}, {len(lst)} term, PID {', '.join(str(x.get('pid', '?')) for x in lst)})"
+            )
         print(f"  Active sessions:   {'; '.join(summary_parts)}")
     elif tx and alive:
         print(f"  Active session:    profile='{tx.get('profile')}' (mode={tx.get('mode')}, PID={disp_pid})")
@@ -519,6 +584,67 @@ def cmd_status(container: AppContainer, as_json: bool = False, no_color: bool = 
         print("  Active session:    none")
     print(f"  Credential store:  {container.cred_store.backend_name()}")
     return 0
+
+
+def _backup_dir_to_zip(
+    src_dir: Path,
+    archive_path: Path,
+    meta_file: Path | None = None,
+    meta_arcname: str | None = None,
+) -> None:
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root_str, dirs, files in os.walk(src_dir, followlinks=False):
+            root_path = Path(root_str)
+            dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
+            for fname in files:
+                item = root_path / fname
+                if (
+                    item.is_file()
+                    and not is_link_or_junction(item)
+                    and item.name not in _EXCLUDED_TOKEN_FILENAMES
+                ):
+                    zf.write(item, arcname=str(item.relative_to(src_dir)))
+        if meta_file is not None and meta_arcname and meta_file.is_file():
+            zf.write(meta_file, arcname=meta_arcname)
+    restrict_file_permissions(archive_path)
+
+
+def _restore_zip_to_dir(
+    archive: Path,
+    dest: Path,
+    no_color: bool = False,
+) -> bool:
+    with zipfile.ZipFile(archive, "r") as zf:
+        safe_members: list[zipfile.ZipInfo] = []
+        for member in zf.infolist():
+            norm_name = member.filename.replace("\\", "/")
+            member_path = Path(norm_name)
+            if member_path.is_absolute():
+                print(_c("Error: Invalid archive path.", C_RED, no_color))
+                return False
+            try:
+                resolved = ensure_within_directory(dest, dest / norm_name)
+            except ValidationError:
+                print(_c(f"Error: Refusing unsafe archive member '{member.filename}'.", C_RED, no_color))
+                return False
+            cur = dest
+            for part in resolved.relative_to(dest.resolve()).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    print(_c(f"Error: Refusing restore over symlink '{part}'.", C_RED, no_color))
+                    return False
+            safe_members.append(member)
+
+        for member in safe_members:
+            if member.is_dir():
+                target_dir = dest / member.filename.replace("\\", "/")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                continue
+            zf.extract(member, dest)
+            extracted_file = dest / member.filename.replace("\\", "/")
+            if extracted_file.is_file():
+                restrict_file_permissions(extracted_file)
+    return True
 
 
 def cmd_backup(container: AppContainer, profile: str, no_color: bool = False) -> int:
@@ -531,25 +657,12 @@ def cmd_backup(container: AppContainer, profile: str, no_color: bool = False) ->
     container.paths.ensure_base_dirs()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     archive_path = container.paths.backups_dir / f"{s.name}-{stamp}.zip"
-    pdir = s.profile_dir
-
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for root_str, dirs, files in os.walk(pdir, followlinks=False):
-            root_path = Path(root_str)
-            dirs[:] = [d for d in dirs if not is_link_or_junction(root_path / d)]
-            for fname in files:
-                item = root_path / fname
-                if (
-                    item.is_file()
-                    and not is_link_or_junction(item)
-                    and item.name not in _EXCLUDED_TOKEN_FILENAMES
-                ):
-                    zf.write(item, arcname=str(item.relative_to(pdir)))
-        meta_file = container.paths.profile_meta_file(s.name)
-        if meta_file.is_file():
-            zf.write(meta_file, arcname=".agyp_profile_meta.json")
-
-    restrict_file_permissions(archive_path)
+    _backup_dir_to_zip(
+        s.profile_dir,
+        archive_path,
+        meta_file=container.paths.profile_meta_file(s.name),
+        meta_arcname=".agyp_profile_meta.json",
+    )
     print(_c(f"✓ Backed up '{s.name}' to {archive_path}", C_GREEN, no_color))
     print(_c("  (Auth tokens excluded from zip for security.)", C_GRAY, no_color))
     return 0
@@ -586,37 +699,8 @@ def cmd_restore(
         return 1
 
     dest = container.store.create_profile_dir(safe)
-    with zipfile.ZipFile(archive, "r") as zf:
-        safe_members: list[zipfile.ZipInfo] = []
-        for member in zf.infolist():
-            norm_name = member.filename.replace("\\", "/")
-            member_path = Path(norm_name)
-            if member_path.is_absolute():
-                print(_c("Error: Invalid archive path.", C_RED, no_color))
-                return 1
-            try:
-                resolved = ensure_within_directory(dest, dest / norm_name)
-            except ValidationError:
-                print(_c(f"Error: Refusing unsafe archive member '{member.filename}'.", C_RED, no_color))
-                return 1
-            # Reject traversal through pre-existing symlinks under dest
-            cur = dest
-            for part in resolved.relative_to(dest.resolve()).parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    print(_c(f"Error: Refusing restore over symlink '{part}'.", C_RED, no_color))
-                    return 1
-            safe_members.append(member)
-
-        for member in safe_members:
-            if member.is_dir():
-                target_dir = dest / member.filename.replace("\\", "/")
-                target_dir.mkdir(parents=True, exist_ok=True)
-                continue
-            zf.extract(member, dest)
-            extracted_file = dest / member.filename.replace("\\", "/")
-            if extracted_file.is_file():
-                restrict_file_permissions(extracted_file)
+    if not _restore_zip_to_dir(archive, dest, no_color=no_color):
+        return 1
 
     container.token_mgr.strip_auth_files(dest)
     extracted_meta = dest / ".agyp_profile_meta.json"
@@ -700,11 +784,421 @@ def cmd_logs(container: AppContainer, lines: int = 40) -> int:
     return 0
 
 
+def _prompt_and_save_project_cli(
+    container: AppContainer,
+    cwd: Path,
+    no_color: bool = False,
+) -> str | None:
+    suggested = suggest_project_name(cwd, stop_at=container.paths.system_home)
+    root = detect_workspace_root(cwd, stop_at=container.paths.system_home)
+    at_home = False
+    try:
+        at_home = cwd.resolve() == container.paths.system_home.resolve()
+    except OSError:
+        pass
+    print(_c(f"\nNo saved project for '{root}'.", C_YELLOW, no_color))
+    try:
+        raw = input(f"Enter project name to save [{suggested}]: ")
+    except (EOFError, KeyboardInterrupt):
+        print(_c("\nCancelled.", C_GRAY, no_color))
+        return None
+    candidate = raw.strip() or suggested
+    safe_proj = validate_project_name(candidate)
+    if at_home:
+        default_dir = container.paths.system_home / safe_proj
+        try:
+            raw_dir = input(f"Enter project folder [{default_dir}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(_c("\nCancelled.", C_GRAY, no_color))
+            return None
+        target_dir = Path(raw_dir).expanduser() if raw_dir else default_dir
+        if not target_dir.is_absolute():
+            target_dir = cwd / target_dir
+        container.project_store.set_workspace_dir(safe_proj, target_dir)
+        container.config_mgr.set_active_project(safe_proj)
+        print(_c(f"✓ Saved project '{safe_proj}' -> {target_dir.resolve()}", C_GREEN, no_color))
+        return safe_proj
+
+    container.project_store.save_project(safe_proj, bind_path=cwd)
+    container.config_mgr.set_active_project(safe_proj)
+    print(_c(f"✓ Saved project '{safe_proj}' for {root}", C_GREEN, no_color))
+    return safe_proj
+
+
+def cmd_project(
+    container: AppContainer,
+    args: list[str],
+    as_json: bool = False,
+    no_color: bool = False,
+) -> int:
+    sub = args[0] if args else "list"
+    rest = args[1:] if args else []
+
+    if sub in ("--help", "-h", "help"):
+        print("Usage:")
+        print("  agyp project [list]")
+        print("  agyp project save [<name>] [--path <dir>]")
+        print("  agyp project use <name> [--path <dir>]")
+        print("  agyp project set-dir <name> <dir>")
+        print("  agyp project unbind [<path>]")
+        print("  agyp project rename <old> <new>")
+        print("  agyp project import <profile> [<project>]")
+        print("  agyp project backup <name>")
+        print("  agyp project restore <name> [--archive <zip>]")
+        print("  agyp project delete <name> [--yes]")
+        return 0
+
+    if sub == "list":
+        cwd = Path.cwd()
+        cwd_proj = container.project_store.resolve_project_for_path(cwd)
+        items = container.project_store.list_projects(include_disk=True)
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "cwd_project": cwd_proj,
+                        "projects": items,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        print()
+        if not items:
+            print(
+                _c(
+                    "  No saved projects yet. Run `agyp project save <name>` or switch to Project mode in `agyp`.\n",
+                    C_GRAY,
+                    no_color,
+                )
+            )
+            return 0
+        print(_c("  Saved projects:\n", C_WHITE, no_color))
+        name_w = max(8, max(len(it["name"]) for it in items) + 1)
+        for it in items:
+            p_name = it["name"]
+            marker = "*" if p_name == cwd_proj else "·"
+            size_s = _format_bytes(int(it.get("disk_bytes", 0)))
+            paths = it.get("paths") or []
+            path_s = ", ".join(paths) if paths else "(unbound)"
+            last_p = f"  last:{it['last_profile']}" if it.get("last_profile") else ""
+            print(
+                f"  {_c(marker, C_GREEN if marker == '*' else C_GRAY, no_color)} "
+                f"{_c(f'{p_name:<{name_w}}', C_CYAN if marker == '*' else C_WHITE, no_color)} "
+                f"{_c(f'{size_s:>8}', C_GRAY, no_color)}  "
+                f"{_c(path_s + last_p, C_GRAY, no_color)}"
+            )
+        print()
+        return 0
+
+    if sub in ("save", "add", "new", "name"):
+        bind_dir = Path.cwd()
+        pos: list[str] = []
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a in ("--path", "-p") and i + 1 < len(rest):
+                bind_dir = Path(rest[i + 1]).expanduser()
+                i += 2
+            elif a.startswith("--path="):
+                bind_dir = Path(a.split("=", 1)[1]).expanduser()
+                i += 1
+            else:
+                pos.append(a)
+                i += 1
+        try:
+            if pos:
+                safe_proj = validate_project_name(pos[0])
+                entry = container.project_store.save_project(safe_proj, bind_path=bind_dir)
+                container.config_mgr.set_active_project(safe_proj)
+                if as_json:
+                    print(json.dumps({"ok": True, "project": entry}, indent=2))
+                else:
+                    bound = ", ".join(entry.get("paths") or [str(bind_dir)])
+                    print(_c(f"✓ Saved project '{safe_proj}' ({bound})", C_GREEN, no_color))
+                return 0
+            if not sys.stdin.isatty():
+                print(
+                    _c("Error: Project name required in non-interactive mode: `agyp project save <name>`.", C_RED, no_color),
+                    file=sys.stderr,
+                )
+                return 1
+            chosen = _prompt_and_save_project_cli(container, bind_dir, no_color=no_color)
+            return 0 if chosen else 1
+        except (ValidationError, ProjectError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    if sub in ("use", "bind"):
+        bind_dir = Path.cwd()
+        pos = []
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a in ("--path", "-p") and i + 1 < len(rest):
+                bind_dir = Path(rest[i + 1]).expanduser()
+                i += 2
+            elif a.startswith("--path="):
+                bind_dir = Path(a.split("=", 1)[1]).expanduser()
+                i += 1
+            else:
+                pos.append(a)
+                i += 1
+        if len(pos) != 1:
+            print(_c("Usage: agyp project use <name> [--path <dir>]", C_RED, no_color))
+            return 1
+        try:
+            safe_proj = validate_project_name(pos[0])
+            entry = container.project_store.save_project(safe_proj, bind_path=bind_dir)
+            container.config_mgr.set_active_project(safe_proj)
+            container.config_mgr.set_launch_mode("project")
+            if as_json:
+                print(json.dumps({"ok": True, "mode": "project", "project": entry}, indent=2))
+            else:
+                print(
+                    _c(
+                        f"✓ Bound '{detect_workspace_root(bind_dir, stop_at=container.paths.system_home)}' to project '{safe_proj}' (mode: project).",
+                        C_GREEN,
+                        no_color,
+                    )
+                )
+            return 0
+        except (ValidationError, ProjectError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    if sub in ("set-dir", "set-path"):
+        if len(rest) != 2:
+            print(_c("Usage: agyp project set-dir <name> <dir>", C_RED, no_color))
+            return 1
+        try:
+            entry = container.project_store.set_workspace_dir(
+                rest[0], Path(rest[1]).expanduser()
+            )
+            if as_json:
+                print(json.dumps({"ok": True, "project": entry}, indent=2))
+            else:
+                print(
+                    _c(
+                        f"✓ Set folder for '{entry['name']}' -> {entry['paths'][0]}",
+                        C_GREEN,
+                        no_color,
+                    )
+                )
+            return 0
+        except (ValidationError, ProjectError, OSError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    if sub == "unbind":
+        target = Path(rest[0]).expanduser() if rest else Path.cwd()
+        removed = container.project_store.unbind_path(target)
+        if as_json:
+            print(json.dumps({"ok": True, "unbound_from": removed}, indent=2))
+        elif removed:
+            print(_c(f"✓ Unbound '{target}' from project '{removed}'.", C_GREEN, no_color))
+        else:
+            print(_c(f"No project binding found for '{target}'.", C_GRAY, no_color))
+        return 0
+
+    if sub == "rename":
+        if len(rest) != 2:
+            print(_c("Usage: agyp project rename <old-name> <new-name>", C_RED, no_color))
+            return 1
+        try:
+            entry = container.project_store.rename_project(rest[0], rest[1])
+            if container.config_mgr.get_active_project() == validate_project_name(rest[0]):
+                container.config_mgr.set_active_project(entry["name"])
+            if as_json:
+                print(json.dumps({"ok": True, "project": entry}, indent=2))
+            else:
+                print(_c(f"✓ Renamed project '{rest[0]}' → '{entry['name']}'", C_GREEN, no_color))
+            return 0
+        except (ValidationError, ProjectError, OSError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    if sub == "import":
+        if not (1 <= len(rest) <= 2):
+            print(_c("Usage: agyp project import <profile> [<project>]", C_RED, no_color))
+            return 1
+        prof_name = rest[0]
+        proj_name = rest[1] if len(rest) == 2 else container.project_store.resolve_project_for_path(Path.cwd())
+        if not proj_name:
+            if sys.stdin.isatty():
+                try:
+                    proj_name = _prompt_and_save_project_cli(container, Path.cwd(), no_color=no_color)
+                except ValidationError as exc:
+                    print(_c(f"Error: {exc}", C_RED, no_color))
+                    return 1
+                if not proj_name:
+                    return 1
+            else:
+                print(
+                    _c("Error: Specify `<project>`: `agyp project import <profile> <project>`.", C_RED, no_color)
+                )
+                return 1
+        try:
+            count = container.session_mgr.import_profile_to_project(prof_name, proj_name)
+            container.project_store.save_project(proj_name, bind_path=Path.cwd())
+            if as_json:
+                print(json.dumps({"ok": True, "profile": prof_name, "project": proj_name, "imported": count}, indent=2))
+            else:
+                print(_c(f"✓ Imported {count} folder(s) from '{prof_name}' into project '{proj_name}'.", C_GREEN, no_color))
+            return 0
+        except (ValidationError, ProfileError, ProjectError, OSError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    if sub == "backup":
+        if len(rest) != 1:
+            print(_c("Usage: agyp project backup <name>", C_RED, no_color))
+            return 1
+        try:
+            proj = container.project_store.get_project(rest[0])
+        except (ValidationError, ProjectError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+        container.paths.ensure_base_dirs()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        archive_path = container.paths.backups_dir / f"project-{proj['name']}-{stamp}.zip"
+        _backup_dir_to_zip(Path(proj["project_dir"]), archive_path)
+        if as_json:
+            print(json.dumps({"ok": True, "project": proj["name"], "archive": str(archive_path)}, indent=2))
+        else:
+            print(_c(f"✓ Backed up project '{proj['name']}' to {archive_path}", C_GREEN, no_color))
+        return 0
+
+    if sub == "restore":
+        archive_str: str | None = None
+        pos = []
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a in ("--archive", "-a") and i + 1 < len(rest):
+                archive_str = rest[i + 1]
+                i += 2
+            elif a.startswith("--archive="):
+                archive_str = a.split("=", 1)[1]
+                i += 1
+            else:
+                pos.append(a)
+                i += 1
+        if len(pos) != 1:
+            print(_c("Usage: agyp project restore <name> [--archive <zip>]", C_RED, no_color))
+            return 1
+        try:
+            safe_proj = validate_project_name(pos[0])
+        except ValidationError as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+        archive = Path(archive_str).expanduser() if archive_str else None
+        if archive is None:
+            if not container.paths.backups_dir.is_dir():
+                print(_c("Error: No backups directory found.", C_RED, no_color))
+                return 1
+            matches = sorted(
+                container.paths.backups_dir.glob(f"project-{safe_proj}-*.zip"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not matches:
+                print(_c(f"Error: No backups found for project '{safe_proj}'.", C_RED, no_color))
+                return 1
+            archive = matches[0]
+        if not archive.is_file():
+            print(_c(f"Error: Backup archive '{archive}' not found.", C_RED, no_color))
+            return 1
+
+        dest = container.project_store.project_dir(safe_proj)
+        dest.mkdir(parents=True, exist_ok=True)
+        if not _restore_zip_to_dir(archive, dest, no_color=no_color):
+            return 1
+        container.token_mgr.strip_auth_files(dest)
+        container.project_store.save_project(safe_proj)
+        if as_json:
+            print(json.dumps({"ok": True, "project": safe_proj, "archive": str(archive)}, indent=2))
+        else:
+            print(_c(f"✓ Restored project '{safe_proj}' from {archive}", C_GREEN, no_color))
+        return 0
+
+    if sub == "delete":
+        yes = "--yes" in rest or "-y" in rest
+        pos = [a for a in rest if a not in ("--yes", "-y")]
+        if len(pos) != 1:
+            print(_c("Usage: agyp project delete <name> [--yes]", C_RED, no_color))
+            return 1
+        target = pos[0]
+        try:
+            container.project_store.get_project(target)
+        except (ValidationError, ProjectError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+        if not yes:
+            try:
+                ans = input(f"Permanently delete project '{target}' and its shared history? (y/N): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print(_c("Cancelled.", C_GRAY, no_color))
+                return 0
+            if ans != "y":
+                print(_c("Cancelled.", C_GRAY, no_color))
+                return 0
+        try:
+            container.project_store.delete_project(target)
+            if container.config_mgr.get_active_project() == target:
+                container.config_mgr.set_active_project(None)
+            if as_json:
+                print(json.dumps({"ok": True, "deleted": target}, indent=2))
+            else:
+                print(_c(f"✓ Deleted project '{target}'.", C_GREEN, no_color))
+            return 0
+        except (ValidationError, ProjectError, OSError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    print(_c(f"Unknown project subcommand: {sub}. Run `agyp project --help`.", C_YELLOW, no_color))
+    return 1
+
+
+def _check_auto_switch_candidate(
+    container: AppContainer,
+    current_profile: str,
+    exit_code: int,
+) -> tuple[str | None, str]:
+    """Return `(next_profile, reason)` if `current_profile` is low/failed and a better alternative exists."""
+    summaries = [s for s in container.profile_mgr.list_profiles() if s.authenticated]
+    others = [s for s in summaries if s.name != current_profile]
+    if not others:
+        return None, ""
+    quotas = container.quota_mgr.batch_get_quotas(
+        [s.name for s in summaries], refresh=True, network=True
+    )
+    cur_q = quotas.get(current_profile)
+    is_low = exit_code != 0
+    if cur_q is not None:
+        if cur_q.is_expired or cur_q.error == "expired":
+            is_low = True
+        else:
+            for bucket in (cur_q.gemini_5h, cur_q.gemini_week, cur_q.claude_5h, cur_q.claude_week):
+                if isinstance(bucket, dict) and isinstance(bucket.get("pct"), (int, float)):
+                    if int(bucket["pct"]) <= 5:
+                        is_low = True
+                        break
+    if not is_low:
+        return None, ""
+    best, reason = select_best_profile(others, quotas)
+    if best is None:
+        return None, ""
+    return best.name, reason
+
+
 def cmd_launch(
     container: AppContainer,
     profile: str,
     agy_args: list[str],
     mode: str | None = None,
+    project_name: str | None = None,
+    auto_switch: bool = False,
     no_color: bool = False,
 ) -> int:
     try:
@@ -713,21 +1207,68 @@ def cmd_launch(
         print(_c(f"Error: {exc}", C_RED, no_color))
         return 1
 
-    eff_mode = mode or container.config_mgr.get_launch_mode()
+    eff_mode = mode or ("project" if project_name else container.config_mgr.get_launch_mode())
+    cwd = Path.cwd()
+    eff_project: str | None = None
+    if eff_mode == "project":
+        try:
+            if project_name is not None:
+                eff_project = validate_project_name(project_name)
+            else:
+                eff_project = container.project_store.resolve_project_for_path(cwd)
+                if not eff_project:
+                    try:
+                        at_home = cwd.resolve() == container.paths.system_home.resolve()
+                    except OSError:
+                        at_home = False
+                    if at_home:
+                        active_p = container.config_mgr.get_active_project()
+                        if active_p and container.project_store.exists(active_p):
+                            eff_project = active_p
+                if not eff_project:
+                    if sys.stdin.isatty():
+                        eff_project = _prompt_and_save_project_cli(container, cwd, no_color=no_color)
+                        if not eff_project:
+                            return 1
+                    else:
+                        raise ProjectRequiredError(cwd)
+        except (ValidationError, ProjectRequiredError) as exc:
+            print(_c(f"Error: {exc}", C_RED, no_color))
+            return 1
+
+    launch_cwd = cwd
+    if eff_mode == "project" and eff_project:
+        proj_ws = container.project_store.get_workspace_dir(eff_project)
+        if proj_ws is not None and proj_ws.is_dir():
+            try:
+                cwd.resolve().relative_to(proj_ws.resolve())
+            except ValueError:
+                launch_cwd = proj_ws
+
     email = container.profile_mgr.get_profile_email(safe) if container.store.exists(safe) else None
     email_tag = (
         f"  [{_c(email, C_CYAN, no_color)}]"
         if email
         else f"  [{_c('login required', C_YELLOW, no_color)}]"
     )
-    print(
-        f"\n{_c(f'Switching to profile {safe!r}', C_BLUE, no_color)}{email_tag}"
-        f"  [{_c(eff_mode, C_GREEN if eff_mode == 'isolated' else C_YELLOW, no_color)}]"
-    )
+    if eff_mode == "isolated":
+        mode_tag = _c("isolated", C_GREEN, no_color)
+    elif eff_mode == "project":
+        mode_tag = _c(f"project: {eff_project}", C_CYAN, no_color)
+    else:
+        mode_tag = _c(eff_mode, C_YELLOW, no_color)
+    print(f"\n{_c(f'Switching to profile {safe!r}', C_BLUE, no_color)}{email_tag}  [{mode_tag}]")
+    if launch_cwd != cwd:
+        print(_c(f"  Working dir: {launch_cwd}", C_GRAY, no_color))
 
     try:
         exit_code, dupes = container.session_mgr.launch_profile(
-            safe, args=agy_args, mode=eff_mode, cwd=Path.cwd(), allow_create=True
+            safe,
+            args=agy_args,
+            mode=eff_mode,
+            cwd=launch_cwd,
+            allow_create=True,
+            project_name=eff_project,
         )
     except LockAcquisitionError as exc:
         print(_c(f"\nError: {exc}", C_RED, no_color))
@@ -743,6 +1284,32 @@ def cmd_launch(
             f"{safe} and {', '.join(dupes)} share [{cur_email}]."
         )
         print(f"   Fix: run `agyp reset-auth {safe}` then re-login with another Google account.\n")
+
+    if auto_switch and sys.stdin.isatty():
+        next_prof, reason = _check_auto_switch_candidate(container, safe, exit_code)
+        if next_prof:
+            ctx_desc = f" in project '{eff_project}'" if eff_mode == "project" and eff_project else ""
+            print(
+                _c(
+                    f"\n⚡ '{safe}' is low/exhausted. Recommended handoff: '{next_prof}' ({reason}){ctx_desc}.",
+                    C_YELLOW,
+                    no_color,
+                )
+            )
+            try:
+                ans = input(f"Switch to '{next_prof}' now? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = "n"
+            if ans in ("", "y", "yes"):
+                return cmd_launch(
+                    container,
+                    next_prof,
+                    agy_args=agy_args,
+                    mode=eff_mode,
+                    project_name=eff_project,
+                    auto_switch=True,
+                    no_color=no_color,
+                )
 
     return exit_code
 
@@ -791,11 +1358,14 @@ def cmd_next(
     container: AppContainer,
     family: str | None = None,
     mode: str | None = None,
+    project_name: str | None = None,
     refresh: bool = False,
     dry_run: bool = False,
     as_json: bool = False,
     agy_args: list[str] | None = None,
     no_color: bool = False,
+    exclude_current: bool = False,
+    auto_switch: bool = False,
 ) -> int:
     """Auto-select the authenticated profile with highest remaining quota and launch it."""
     if family not in (None, "claude", "gemini"):
@@ -806,8 +1376,8 @@ def cmd_next(
             print(_c(f"✗ {msg}", C_RED, no_color), file=sys.stderr)
         return 1
 
-    if mode is not None and mode not in ("isolated", "unified"):
-        msg = f"Invalid launch mode '{mode}'. Expected 'isolated' or 'unified'."
+    if mode is not None and mode not in VALID_LAUNCH_MODES:
+        msg = f"Invalid launch mode '{mode}'. Expected 'isolated', 'unified', or 'project'."
         if as_json:
             print(json.dumps({"ok": False, "error": msg}, indent=2))
         else:
@@ -815,6 +1385,11 @@ def cmd_next(
         return 1
 
     summaries = container.profile_mgr.list_profiles()
+    if exclude_current:
+        cur = container.config_mgr.get_selected_profile()
+        filtered = [s for s in summaries if s.authenticated and s.name != cur]
+        if filtered:
+            summaries = filtered
     auth_names = [s.name for s in summaries if s.authenticated]
     quotas = (
         container.quota_mgr.batch_get_quotas(auth_names, refresh=refresh, network=True)
@@ -838,7 +1413,22 @@ def cmd_next(
             print(_c(f"✗ {reason}", C_RED, no_color), file=sys.stderr)
         return 1
 
-    eff_mode = mode or container.config_mgr.get_launch_mode()
+    eff_mode = mode or ("project" if project_name else container.config_mgr.get_launch_mode())
+    eff_project: str | None = None
+    if eff_mode == "project":
+        try:
+            eff_project = (
+                validate_project_name(project_name)
+                if project_name is not None
+                else container.project_store.resolve_project_for_path(Path.cwd())
+            )
+        except ValidationError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(_c(f"✗ {exc}", C_RED, no_color), file=sys.stderr)
+            return 1
+
     q = quotas.get(best.name)
 
     def _pct_of(bucket: dict | None) -> int | None:
@@ -851,6 +1441,7 @@ def cmd_next(
             "email": best.email or None,
             "family": family or "balanced",
             "mode": eff_mode,
+            "project": eff_project,
             "reason": reason,
             "dry_run": bool(dry_run),
             "quotas": {
@@ -869,8 +1460,9 @@ def cmd_next(
         )
         email_part = f"  [{best.email}]" if best.email else ""
         fam_label = family or "balanced"
+        action_verb = "Handing off to" if exclude_current else "Auto-selected"
         print(
-            _c(f"\n⚡ Auto-selected '{best.name}'", C_CYAN, no_color)
+            _c(f"\n⚡ {action_verb} '{best.name}'", C_CYAN, no_color)
             + _c(email_part, C_GRAY, no_color)
             + _c(f"  ({fam_label}: {reason})", C_GRAY, no_color)
         )
@@ -885,5 +1477,38 @@ def cmd_next(
         best.name,
         agy_args=list(agy_args or []),
         mode=eff_mode,
+        project_name=project_name,
+        auto_switch=auto_switch,
         no_color=no_color,
+    )
+
+
+def cmd_handoff(
+    container: AppContainer,
+    family: str | None = None,
+    mode: str | None = None,
+    project_name: str | None = None,
+    refresh: bool = True,
+    dry_run: bool = False,
+    as_json: bool = False,
+    agy_args: list[str] | None = None,
+    no_color: bool = False,
+) -> int:
+    """Hand off active session to the best alternative profile, preserving project context."""
+    eff_mode = mode
+    if eff_mode is None:
+        if project_name or container.project_store.resolve_project_for_path(Path.cwd()):
+            eff_mode = "project"
+    return cmd_next(
+        container,
+        family=family,
+        mode=eff_mode,
+        project_name=project_name,
+        refresh=refresh,
+        dry_run=dry_run,
+        as_json=as_json,
+        agy_args=agy_args,
+        no_color=no_color,
+        exclude_current=True,
+        auto_switch=True,
     )
