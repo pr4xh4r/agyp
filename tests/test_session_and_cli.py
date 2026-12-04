@@ -685,6 +685,59 @@ class TestSessionAndCli(unittest.TestCase):
                         rec = json.loads(out_file.read_text(encoding="utf-8"))
                         self.assertEqual(Path(rec["HOME"]).resolve(), real_env_home.resolve())
 
+    def test_auto_login_and_unknown_command_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            container, backend = make_container(root)
+            agy_exe = create_mock_agy(root)
+            container.config_mgr.set("agy_path", str(agy_exe))
+
+            # 1. Unknown CLI command / profile does NOT auto-create or launch agy
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                code_unknown = run_cli(["not-a-real-profile"], container=container)
+            self.assertEqual(code_unknown, 1)
+            self.assertFalse(container.store.exists("not-a-real-profile"))
+
+            # 2. Fresh unified launch aborts if global keyring slot cannot be cleared
+            container.profile_mgr.add_profile("fresh_uni")
+            container.cred_store.set_global_agy_token(make_token_json("prev@example.com"))
+            with patch.object(container.cred_store, "delete_global_agy_token", return_value=False):
+                with self.assertRaises(RuntimeError):
+                    container.session_mgr.launch_profile("fresh_uni", mode="unified")
+
+            # 3. `jetski-standalone-oauth-token` is seeded, synced back, and stripped on reset-auth
+            p1 = container.profile_mgr.add_profile("p_jetski")
+            tok1 = make_token_json("j1@example.com", access_token="ya29.j1")
+            container.cred_store.set_profile_token("p_jetski", tok1)
+
+            def _write_jetski(executable, args, cwd, env, on_spawn=None):
+                self.assertNotIn("ANTIGRAVITY_APP_DATA_DIR", env)
+                jfile = Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "jetski-standalone-oauth-token"
+                self.assertTrue(jfile.is_file())
+                jfile.write_text(make_token_json("j1@example.com", access_token="ya29.j2"), encoding="utf-8")
+                return 0
+
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_APP_DATA_DIR": "/tmp/leaked_parent_dir"},
+                clear=False,
+            ):
+                with patch("agyp.session.launch_process", side_effect=_write_jetski):
+                    code_j, _ = container.session_mgr.launch_profile("p_jetski", mode="isolated")
+            self.assertEqual(code_j, 0)
+            synced = container.cred_store.get_profile_token("p_jetski")
+            self.assertIsNotNone(synced)
+            assert synced is not None
+            self.assertIn("ya29.j2", synced)
+
+            # Stripped cleanly on reset-auth
+            container.profile_mgr.reset_auth("p_jetski")
+            self.assertFalse(
+                (p1.profile_dir / ".gemini" / "antigravity-cli" / "jetski-standalone-oauth-token").exists()
+            )
+            self.assertIsNone(backend.get_password("agyp.profiles", "profile:p_jetski"))
+
 
 if __name__ == "__main__":
     unittest.main()

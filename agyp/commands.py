@@ -53,6 +53,7 @@ from agyp.version import VERSION
 _EXCLUDED_TOKEN_FILENAMES = frozenset(
     {
         "antigravity-oauth-token",
+        "jetski-standalone-oauth-token",
         "oauth_creds.json",
         "google_accounts.json",
         "keyring_token.json",
@@ -1200,6 +1201,7 @@ def cmd_launch(
     project_name: str | None = None,
     auto_switch: bool = False,
     no_color: bool = False,
+    allow_create: bool = True,
 ) -> int:
     try:
         safe = validate_profile_name(profile)
@@ -1267,7 +1269,7 @@ def cmd_launch(
             args=agy_args,
             mode=eff_mode,
             cwd=launch_cwd,
-            allow_create=True,
+            allow_create=allow_create,
             project_name=eff_project,
         )
     except LockAcquisitionError as exc:

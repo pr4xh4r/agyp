@@ -229,6 +229,17 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
                 file=sys.stderr,
             )
             return 1
+        if not ctx.store.exists(cmd):
+            print(
+                _c(
+                    f"Error: unknown command or profile '{cmd}'. Run `agyp add {cmd}` or "
+                    f"`agyp login {cmd}` to create it, or `agyp --help` for usage.",
+                    C_RED,
+                    eff_no_color,
+                ),
+                file=sys.stderr,
+            )
+            return 1
         return cmd_launch(
             ctx,
             cmd,
@@ -237,6 +248,7 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
             project_name=direct_project,
             auto_switch=direct_auto_switch,
             no_color=eff_no_color,
+            allow_create=False,
         )
 
     if cmd == "switch":
@@ -295,6 +307,7 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
             agy_args = rest[i:]
             break
 
+        profile_from_cli = profile is not None
         if not profile:
             selected, sel_mode = run_interactive_tui(ctx, plain=eff_no_color, quick=quick)
             if not selected:
@@ -317,6 +330,7 @@ def run_cli(argv: list[str] | None = None, container: AppContainer | None = None
             project_name=project_name,
             auto_switch=auto_switch,
             no_color=eff_no_color,
+            allow_create=not profile_from_cli,
         )
 
     if cmd in ("next", "auto", "handoff"):

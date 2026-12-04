@@ -24,8 +24,14 @@ KEYRING_TOKEN_FILE = "keyring_token.json"
 
 TOKEN_RELPATHS: tuple[Path, ...] = (
     Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token",
+    Path(".gemini") / "antigravity-cli" / "jetski-standalone-oauth-token",
     Path(".gemini") / "oauth_creds.json",
     Path(".gemini") / "google_accounts.json",
+)
+
+LOCAL_CLI_TOKEN_RELPATHS: tuple[Path, ...] = (
+    TOKEN_RELPATHS[0],
+    TOKEN_RELPATHS[1],
 )
 
 
@@ -888,8 +894,9 @@ class TokenManager:
     def migrate_old_tokens(self, profile_dir: Path) -> None:
         old_names = {
             "antigravity-oauth-token": TOKEN_RELPATHS[0],
-            "oauth_creds.json": TOKEN_RELPATHS[1],
-            "google_accounts.json": TOKEN_RELPATHS[2],
+            "jetski-standalone-oauth-token": TOKEN_RELPATHS[1],
+            "oauth_creds.json": TOKEN_RELPATHS[2],
+            "google_accounts.json": TOKEN_RELPATHS[3],
         }
         for fname, rel in old_names.items():
             old = profile_dir / fname
@@ -1026,29 +1033,47 @@ class TokenManager:
         return True, email, "ok"
 
     def seed_local_token_file(self, profile_dir: Path, token_str: str) -> None:
-        """Write `token_str` atomically into isolated `antigravity-oauth-token` path (0o600)."""
+        """Write `token_str` atomically into isolated CLI token paths (0o600)."""
         if not token_str:
             return
-        target = profile_dir / TOKEN_RELPATHS[0]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(target, token_str, restrict=True)
+        for rel in LOCAL_CLI_TOKEN_RELPATHS:
+            target = profile_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(target, token_str, restrict=True)
 
     def sync_local_file_to_profile(
         self,
         profile_name: str,
         bound_email: str | None = None,
     ) -> tuple[bool, str | None, str]:
-        """Read isolated `antigravity-oauth-token` file and safely merge into `CredentialStore`."""
+        """Read isolated CLI oauth token file and safely merge into `CredentialStore`."""
         profile_dir = self.paths.profile_dir(profile_name)
-        tok_file = profile_dir / TOKEN_RELPATHS[0]
-        if not tok_file.is_file():
+        existing_files = [
+            profile_dir / rel for rel in LOCAL_CLI_TOKEN_RELPATHS if (profile_dir / rel).is_file()
+        ]
+        if not existing_files:
             return False, None, "no_local_token"
-        try:
-            live_tok = tok_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            return False, None, "unreadable_local_token"
+
+        def _mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        existing_files.sort(key=_mtime, reverse=True)
+        live_tok = ""
+        had_read_err = False
+        for tok_file in existing_files:
+            try:
+                text = tok_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                had_read_err = True
+                continue
+            if text:
+                live_tok = text
+                break
         if not live_tok:
-            return False, None, "empty_local_token"
+            return False, None, "unreadable_local_token" if had_read_err else "empty_local_token"
 
         existing_tok = self.cred_store.get_profile_token(profile_name)
         merged_tok, email, status = safe_merge_token(

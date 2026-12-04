@@ -123,6 +123,69 @@ class TestPlatformAdapters(unittest.TestCase):
         self.assertEqual(captured_cmds[0][1:4], ["/d", "/s", "/c"])
         self.assertEqual(captured_cmds[0][4:], [str(cmd_path), "--version"])
 
+    def test_oauth_only_shim_and_app_data_dir_isolation(self) -> None:
+        plat = LinuxPlatform()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "p1"
+            iso_env = plat.build_isolated_env(
+                {"PATH": "/usr/bin", "ANTIGRAVITY_APP_DATA_DIR": "/home/orig/.gemini/antigravity-cli"},
+                pdir,
+            )
+            self.assertNotIn("ANTIGRAVITY_APP_DATA_DIR", iso_env)
+            uni_env = plat.build_unified_env(
+                {"PATH": "/usr/bin", "ANTIGRAVITY_APP_DATA_DIR": "/home/orig/.gemini/antigravity-cli"},
+                root,
+            )
+            self.assertNotIn("ANTIGRAVITY_APP_DATA_DIR", uni_env)
+
+            if os.name == "nt":
+                return
+
+            priv_out = root / "priv.json"
+            fallback_out = root / "fallback.json"
+            priv_py = root / "priv.py"
+            priv_py.write_text(
+                f"import json, sys; open({str(priv_out)!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            fake_browser = root / "chrome"
+            fake_browser.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" "{priv_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_browser.chmod(0o755)
+
+            fallback_bin = root / "sysbin"
+            fallback_bin.mkdir()
+            fb_py = root / "fb.py"
+            fb_py.write_text(
+                f"import json, sys; open({str(fallback_out)!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            fake_xdg = fallback_bin / "xdg-open"
+            fake_xdg.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" "{fb_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_xdg.chmod(0o755)
+
+            shim_dir = root / "shim"
+            env = {"PATH": str(fallback_bin)}
+            with patch.object(
+                plat, "find_private_browser_command", return_value=[str(fake_browser), "--incognito"]
+            ):
+                self.assertTrue(plat.setup_private_browser_env(env, shim_dir, oauth_only=True))
+
+            oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=123"
+            subprocess.run([env["BROWSER"], oauth_url], check=True, shell=False)
+            self.assertEqual(json.loads(priv_out.read_text()), ["--incognito", oauth_url])
+            self.assertFalse(fallback_out.exists())
+
+            docs_url = "https://example.com/docs"
+            subprocess.run([str(shim_dir / "xdg-open"), docs_url], check=True, shell=False)
+            self.assertEqual(json.loads(fallback_out.read_text()), [docs_url])
+
 
 if __name__ == "__main__":
     unittest.main()

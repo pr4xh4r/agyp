@@ -124,6 +124,7 @@ class SessionManager:
     _EXCLUDED_SYNC_NAMES: frozenset[str] = frozenset(
         {
             "antigravity-oauth-token",
+            "jetski-standalone-oauth-token",
             "oauth_creds.json",
             "google_accounts.json",
             "keyring_token.json",
@@ -510,6 +511,7 @@ class SessionManager:
             return self.platform.build_unified_env(os.environ, self.unified_home())
         env = dict(os.environ)
         env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+        env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
         return env
 
     def _is_tx_alive_for_other_profile(self, profile_name: str) -> dict | None:
@@ -673,16 +675,26 @@ class SessionManager:
                                     )
                                 self.cred_store.set_global_agy_token(profile_tok)
                             else:
-                                self.cred_store.delete_global_agy_token()
-                                stale_token = self.cred_store.get_global_agy_token()
+                                deleted = self.cred_store.delete_global_agy_token()
+                                remaining = self.cred_store.get_global_agy_token()
+                                if not deleted or remaining is not None:
+                                    raise RuntimeError(
+                                        "Could not clear global Antigravity slot before launching fresh profile. "
+                                        "Aborting to prevent automatic sign-in to the previous account."
+                                    )
 
                         lease = self.lease_registry.acquire_lease(summary.name, launch_mode)
                         if is_primary:
                             self.swap_in_unified(profile_dir)
                         env = self._build_primary_unified_env()
 
-                        if fresh:
-                            self.platform.setup_private_browser_env(env, shim_dir)
+                        if not self.platform.setup_private_browser_env(
+                            env, shim_dir, oauth_only=not fresh
+                        ):
+                            _log.warning(
+                                "No private browser detected for '%s'; OAuth may reuse an existing browser session.",
+                                summary.name,
+                            )
 
                         self.config_mgr.set_selected_profile(summary.name)
                         self.store.save_meta(
@@ -783,8 +795,13 @@ class SessionManager:
                 )
                 env = self.platform.build_isolated_env(os.environ, profile_dir)
                 env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
-                if fresh:
-                    self.platform.setup_private_browser_env(env, shim_dir)
+                if not self.platform.setup_private_browser_env(
+                    env, shim_dir, oauth_only=not fresh
+                ):
+                    _log.warning(
+                        "No private browser detected for '%s'; OAuth may reuse an existing browser session.",
+                        summary.name,
+                    )
 
                 self.config_mgr.set_selected_profile(summary.name)
                 self.store.save_meta(

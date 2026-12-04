@@ -167,6 +167,8 @@ class PlatformAdapter(ABC):
         env["XDG_DATA_HOME"] = str(target_home / ".local" / "share")
         env["XDG_CACHE_HOME"] = str(target_home / ".cache")
         env["XDG_STATE_HOME"] = str(target_home / ".local" / "state")
+        # Never inherit parent agy session's app data directory across profiles
+        env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
         return env
 
     @abstractmethod
@@ -197,9 +199,12 @@ class PlatformAdapter(ABC):
         self,
         env: dict[str, str],
         shim_dir: Path,
+        oauth_only: bool = False,
     ) -> bool:
         """Configure `BROWSER` (and `PATH` xdg-open shim on Linux) for incognito login.
 
+        When `oauth_only=True`, only Google OAuth URLs are forced into incognito/private mode
+        while other links fall back to the system opener.
         Returns True if a private browser command was detected and configured.
         """
         cmd = self.find_private_browser_command()
@@ -210,22 +215,48 @@ class PlatformAdapter(ABC):
         if os.name == "nt":
             shim = shim_dir / "agyp-private-browser.cmd"
             quoted = " ".join(f'"{c}"' if " " in c or "\\" in c else c for c in cmd)
-            shim.write_text(f"@echo off\r\n{quoted} %*\r\n", encoding="utf-8")
+            if oauth_only:
+                shim.write_text(
+                    "@echo off\r\n"
+                    'echo %* | findstr /I "accounts.google.com" >nul\r\n'
+                    f"if not errorlevel 1 ({quoted} %*) else (start \"\" %*)\r\n",
+                    encoding="utf-8",
+                )
+            else:
+                shim.write_text(f"@echo off\r\n{quoted} %*\r\n", encoding="utf-8")
             env["BROWSER"] = str(shim)
             return True
 
         shim = shim_dir / "agyp-private-browser.sh"
         quoted = " ".join(shlex.quote(c) for c in cmd)
-        shim.write_text(f'#!/bin/sh\nexec {quoted} "$@"\n', encoding="utf-8")
+        real_xdg = shutil.which("xdg-open", path=env.get("PATH"))
+        if oauth_only:
+            fallback_cmd = (
+                f'exec {shlex.quote(real_xdg)} "$@"'
+                if real_xdg
+                else f'exec {quoted} "$@"'
+            )
+            script_body = (
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                '  *accounts.google.com*)\n'
+                f'    exec {quoted} "$@"\n'
+                "    ;;\n"
+                "  *)\n"
+                f"    {fallback_cmd}\n"
+                "    ;;\n"
+                "esac\n"
+            )
+        else:
+            script_body = f'#!/bin/sh\nexec {quoted} "$@"\n'
+
+        shim.write_text(script_body, encoding="utf-8")
         shim.chmod(0o755)
         env["BROWSER"] = str(shim)
 
         if self.name == "linux":
             xdg_shim = shim_dir / "xdg-open"
-            xdg_shim.write_text(
-                f'#!/bin/sh\nexec {quoted} "$@"\n',
-                encoding="utf-8",
-            )
+            xdg_shim.write_text(script_body, encoding="utf-8")
             xdg_shim.chmod(0o755)
             env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
 
@@ -439,6 +470,7 @@ class WindowsPlatform(PlatformAdapter):
         env["HOME"] = str(target_home)
         env["APPDATA"] = str(roaming)
         env["LOCALAPPDATA"] = str(local)
+        env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
         return env
 
     def build_isolated_env(
